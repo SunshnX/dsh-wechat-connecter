@@ -48,6 +48,22 @@ def log(level: str, text: str) -> None:
     emit("log", level=level, text=str(text))
 
 
+# 语音识别（云端 ASR）：模块顶层导入，供 WeChatRuntime._on_message 回调引用。
+# 之前放在 main() 里 import 会变成局部变量，类方法里访问不到 → NameError。
+# 导入失败降级为不识别，不影响收发消息。
+try:
+    from voice import configure as voice_configure, transcribe_voice
+    VOICE_AVAILABLE = True
+except Exception:  # noqa: BLE001
+    VOICE_AVAILABLE = False
+
+    def transcribe_voice(*args, **kwargs):  # noqa: F811
+        return ""
+
+    def voice_configure(*args, **kwargs):
+        pass
+
+
 def load_config(argv) -> dict:
     if len(argv) > 1:
         try:
@@ -85,18 +101,9 @@ def main() -> int:
         log("error", f"打开微信数据库失败（请确认微信已登录）：{exc}")
         return 2
 
-    # 语音识别模块（可选，云端 ASR）：导入失败则降级为不识别，不影响收发消息。
-    try:
-        from voice import configure as voice_configure, transcribe_voice
-    except Exception as exc:  # noqa: BLE001
-        log("warn", f"语音识别模块不可用（{exc}），语音消息将按占位处理")
-
-        def transcribe_voice(*args, **kwargs):  # noqa: F811
-            return ""
-
-        def voice_configure(*args, **kwargs):
-            pass
-
+    # 语音识别模块已在顶层导入；导入失败则降级为不识别。
+    if not VOICE_AVAILABLE:
+        log("warn", "语音识别模块不可用，语音消息将按占位处理")
         voice_recognition = False
 
     # 注入 Node 宿主半解析好的 ASR 配置（apiKey 不落盘，仅存在于进程内存）。
