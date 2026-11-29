@@ -26,7 +26,7 @@ import { checkDeps, installDeps, resolvePython } from "./deps";
 import { installMemory } from "./memory";
 
 const name = "dsh-wechat-connecter";
-const inject = ["connection", "sessionTitle", "systemPrompt", "tools"] as string[];
+const inject = ["connection", "sessionTitle", "systemPrompt", "tools", "credentials"] as string[];
 
 // ---------------------------------------------------------------------------
 // Config schema (for the DSH config editor / form auto-generation reference).
@@ -43,6 +43,18 @@ const Config = z
     workspace: z.string().default(""),
     scheduledDelivery: z.boolean().default(true),
     autoRenameTitle: z.boolean().default(true),
+    voiceRecognition: z.boolean().default(true),
+    voice: z
+      .object({
+        enabled: z.boolean().default(true),
+        baseUrl: z.string().default(""),
+        provider: z.union([z.const("deepseek"), z.const("openai")]).default("deepseek"),
+        model: z.string().default(""),
+        apiKey: z.string().default(""),
+        timeoutSec: z.number().default(90),
+        maxSeconds: z.number().default(120),
+      })
+      .default({ enabled: true, baseUrl: "", provider: "deepseek", model: "", apiKey: "", timeoutSec: 90, maxSeconds: 120 }),
     memory: z
       .object({
         enabled: z.boolean().default(true),
@@ -553,6 +565,32 @@ function apply(ctx: any, _config: unknown) {
 
   bridge.onMessage = handleInbound;
 
+  /** 解析云端 ASR 的 API Key：用户手填优先，否则复用 DSH 已配置的 DeepSeek Key。 */
+  async function resolveAsrKey(): Promise<string> {
+    const manual = String(store.config.voice?.apiKey ?? "").trim();
+    if (manual) return manual;
+    try {
+      const creds = ctx.credentials;
+      if (creds && typeof creds.resolve === "function") {
+        // DSH 的 Key 是「环境变量名引用」，DeepSeek 官方 ref 为 DEEPSEEK_API_KEY。
+        for (const refName of ["DEEPSEEK_API_KEY", "DEEPSEEK_KEY", "OPENAI_API_KEY"]) {
+          try {
+            const resolved = await creds.resolve(refName);
+            if (resolved?.value) {
+              logger.info(`[${name}] 语音识别复用 DSH 的 ${refName}`);
+              return String(resolved.value);
+            }
+          } catch {
+            /* 该 ref 未配置，尝试下一个 */
+          }
+        }
+      }
+    } catch (error) {
+      logger.warn(`[${name}] 读取 DSH 凭据失败: ${String(error)}`);
+    }
+    return "";
+  }
+
   // -- bridge control --------------------------------------------------------
   async function startBridge(): Promise<{ ok: boolean; message: string; python?: string }> {
     if (bridge.status === "running" || bridge.status === "starting") {
@@ -567,7 +605,20 @@ function apply(ctx: any, _config: unknown) {
       logger.warn(`[${name}] 依赖未安装（${deps.message}），请先安装依赖。`);
       return { ok: false, message: "wechatauto 未安装，请先点击「安装依赖」。", python: resolved.python };
     }
-    bridge.start(resolved.python);
+    const voice = store.config.voice;
+    const asr = {
+      enabled: store.config.voiceRecognition && voice.enabled,
+      baseUrl: String(voice.baseUrl ?? "").trim(),
+      provider: voice.provider,
+      model: String(voice.model ?? "").trim(),
+      apiKey: await resolveAsrKey(),
+      timeoutSec: voice.timeoutSec,
+      maxSeconds: voice.maxSeconds,
+    };
+    if (asr.enabled && !asr.apiKey) {
+      logger.warn(`[${name}] 语音识别未配置 API Key：请在设置页填写，或确认 DSH 已配置 DeepSeek Key`);
+    }
+    bridge.start(resolved.python, asr);
     return { ok: true, message: "桥接启动中…", python: resolved.python };
   }
 

@@ -352,6 +352,59 @@ export function WechatPanel(props: { api: Api }) {
       h(SettingRow, { title: "启用自动回复", desc: "关闭后插件只收不发", checked: config.enabled, onChange: (v) => patch({ enabled: v }) }),
       h(SettingRow, { title: "定时任务投递", desc: "定时/计划任务在绑定会话里的回复也发到微信", checked: config.scheduledDelivery, onChange: (v) => patch({ scheduledDelivery: v }) }),
       h(SettingRow, { title: "自动命名会话", desc: "会话标题设为「微信 · 对端名字」，像 dsh-im 那样带渠道标识", checked: config.autoRenameTitle, onChange: (v) => patch({ autoRenameTitle: v }) }),
+      h(SettingRow, { title: "语音转文字", desc: "对方发的语音用云端识别成文字（复用 DSH 的 DeepSeek Key，无需下载模型）", checked: config.voiceRecognition, onChange: (v) => patch({ voiceRecognition: v }) }),
+      config.voiceRecognition
+        ? h(
+            "div",
+            { className: "wc-section" },
+            h(
+              "div",
+              { className: "wc-row" },
+              h(
+                "div",
+                { className: "wc-field" },
+                h("span", { className: "wc-label" }, "服务商"),
+                h("select", {
+                  className: "wc-input",
+                  value: config.voice?.provider ?? "deepseek",
+                  onChange: (e: any) => patch({ voice: { ...config.voice, provider: e.target.value } } as any),
+                },
+                  h("option", { value: "deepseek" }, "DeepSeek"),
+                  h("option", { value: "openai" }, "OpenAI 兼容"),
+                ),
+              ),
+              h(
+                "div",
+                { className: "wc-field" },
+                h("span", { className: "wc-label" }, "API Key（留空=用 DSH 的 DeepSeek Key）"),
+                h("input", {
+                  className: "wc-input",
+                  type: "password",
+                  placeholder: "留空自动复用 DSH 凭据",
+                  value: config.voice?.apiKey ?? "",
+                  onChange: (e: any) => patch({ voice: { ...config.voice, apiKey: e.target.value } } as any),
+                }),
+              ),
+            ),
+            h(
+              "div",
+              { className: "wc-row" },
+              h(
+                "div",
+                { className: "wc-field" },
+                h("span", { className: "wc-label" }, "接口地址（留空=官方）"),
+                h("input", {
+                  className: "wc-input",
+                  type: "text",
+                  placeholder: (config.voice?.provider ?? "deepseek") === "deepseek" ? "https://api.deepseek.com/v1/tools/asr" : "OpenAI 兼容 ASR 地址",
+                  value: config.voice?.baseUrl ?? "",
+                  onChange: (e: any) => patch({ voice: { ...config.voice, baseUrl: e.target.value } } as any),
+                }),
+              ),
+            ),
+            h("p", { className: "wc-hint" }, "云端识别每条语音都会调用接口；Key 只保存在本机配置，不随消息发送。改完需重启桥接生效。"),
+          )
+        : null,
       h(SettingRow, { title: "文件式长期记忆", desc: "Agent 用 memory_read/append/rewrite 读写记忆，自动注入提示词", checked: config.memory?.enabled ?? true, onChange: (v) => patch({ memory: { ...(config.memory ?? { inject: true, layered: true, injectMaxChars: 8000, maxBytes: 1048576, order: 0.5 }), enabled: v } } as any) }),
       config.memory?.enabled
         ? h(

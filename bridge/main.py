@@ -62,6 +62,7 @@ def main() -> int:
     send_mode = str(config.get("sendMode", "auto"))
     poll_interval = float(config.get("pollInterval", 0.5))
     bot_name = str(config.get("botName", ""))
+    voice_recognition = bool(config.get("voiceRecognition", True))
 
     log("info", "桥接启动，正在导入 wechatauto…")
     try:
@@ -84,9 +85,29 @@ def main() -> int:
         log("error", f"打开微信数据库失败（请确认微信已登录）：{exc}")
         return 2
 
-    runtime = WeChatRuntime(db, send_mode=send_mode, bot_name=bot_name)
+    # 语音识别模块（可选，云端 ASR）：导入失败则降级为不识别，不影响收发消息。
+    try:
+        from voice import configure as voice_configure, transcribe_voice
+    except Exception as exc:  # noqa: BLE001
+        log("warn", f"语音识别模块不可用（{exc}），语音消息将按占位处理")
+
+        def transcribe_voice(*args, **kwargs):  # noqa: F811
+            return ""
+
+        def voice_configure(*args, **kwargs):
+            pass
+
+        voice_recognition = False
+
+    # 注入 Node 宿主半解析好的 ASR 配置（apiKey 不落盘，仅存在于进程内存）。
+    voice_configure(config.get("asr"))
+
+    runtime = WeChatRuntime(db, send_mode=send_mode, bot_name=bot_name,
+                            voice_recognition=voice_recognition)
     runtime.start_listener(interval=poll_interval)
     log("info", f"监听器已启动（间隔 {poll_interval}s，发送模式 {send_mode}）")
+    if voice_recognition and (config.get("asr") or {}).get("enabled"):
+        log("info", "云端语音识别已启用")
     emit("ready", account=str(getattr(db, "wxid", "") or ""))
 
     # stdin command loop
@@ -123,10 +144,12 @@ def main() -> int:
 class WeChatRuntime:
     """Owns the DB Listener and the send path."""
 
-    def __init__(self, db, send_mode: str = "auto", bot_name: str = ""):
+    def __init__(self, db, send_mode: str = "auto", bot_name: str = "",
+                 voice_recognition: bool = True):
         self.db = db
         self.send_mode = send_mode
         self.bot_name = bot_name
+        self.voice_recognition = voice_recognition
         self._listener = None
         self._send_lock = threading.Lock()
         self._gui = None
@@ -168,6 +191,18 @@ class WeChatRuntime:
             # 跳过非文本消息（图片/语音/文件等无正文内容）。
             if msg_type not in ("文本", None) and not content:
                 return
+
+            # 语音消息：尝试转文字（识别失败/模型未就绪则保持「[语音]」占位）。
+            if msg_type == "语音" and self.voice_recognition:
+                try:
+                    text = transcribe_voice(
+                        self.db, username,
+                        msg.get("local_id"), msg.get("shard", ""), log)
+                    if text:
+                        content = text
+                        log("info", f"语音识别（{username}）：{text}")
+                except Exception as exc:  # noqa: BLE001
+                    log("warn", f"语音识别异常：{exc}")
 
             is_at = self._detect_at(content, username)
             # 会话标题用：备注/昵称优先，查不到再退回 wxid。

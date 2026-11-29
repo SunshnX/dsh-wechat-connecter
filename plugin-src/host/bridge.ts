@@ -8,6 +8,17 @@ import type { WechatConnecterConfig, SendMode } from "./config";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
+/** 云端 ASR 运行时配置（Key 由宿主半解析后传入，不落盘）。 */
+export interface AsrRuntimeConfig {
+  enabled: boolean;
+  baseUrl: string;
+  provider: "deepseek" | "openai";
+  model: string;
+  apiKey: string;
+  timeoutSec: number;
+  maxSeconds: number;
+}
+
 export type BridgeStatus = "stopped" | "starting" | "running" | "error";
 
 export interface InboundMessage {
@@ -86,13 +97,15 @@ export class BridgeProcess {
     this.pushLog(level, text);
   }
 
-  start(pythonPath: string): void {
+  start(pythonPath: string, asr?: AsrRuntimeConfig): void {
     if (this.child) return;
     this.setStatus("starting");
     const configJson = JSON.stringify({
       sendMode: this.config.sendMode,
       pollInterval: this.config.pollInterval,
       botName: this.config.botName,
+      voiceRecognition: this.config.voiceRecognition,
+      asr: asr ?? null,
       bridgeDir: this.bridgeDir,
     });
 

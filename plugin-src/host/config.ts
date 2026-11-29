@@ -67,6 +67,23 @@ export interface ModelConfig {
   model: string;
 }
 
+export interface VoiceConfig {
+  /** 是否启用语音转文字。 */
+  enabled: boolean;
+  /** ASR 接口地址；空 = 用 DeepSeek 官方 /v1/tools/asr。 */
+  baseUrl: string;
+  /** ASR 服务商：deepseek（multipart）或 openai（base64 messages）。 */
+  provider: "deepseek" | "openai";
+  /** 模型名（openai 兼容模式用）。 */
+  model: string;
+  /** API Key；空 = 自动使用 DSH 已配置的 DeepSeek Key。 */
+  apiKey: string;
+  /** 单次识别超时（秒）。 */
+  timeoutSec: number;
+  /** 超过该时长的语音跳过（秒）。 */
+  maxSeconds: number;
+}
+
 export interface MemoryConfig {
   enabled: boolean;
   inject: boolean;
@@ -100,6 +117,10 @@ export interface WechatConnecterConfig {
   scheduledDelivery: boolean;
   /** 自动把会话改名为「微信 · 对端名字」（像 dsh-im 的渠道标题前缀）。 */
   autoRenameTitle: boolean;
+  /** 语音消息自动转文字（云端 ASR，识别失败按「[语音]」占位处理）。 */
+  voiceRecognition: boolean;
+  /** 云端 ASR 配置。 */
+  voice: VoiceConfig;
   /** 文件式长期记忆（移植自 dsh-soul-md）。 */
   memory: MemoryConfig;
   private: PrivateChatConfig;
@@ -136,6 +157,16 @@ export function defaultConfig(): WechatConnecterConfig {
     workspace: "",
     scheduledDelivery: true,
     autoRenameTitle: true,
+    voiceRecognition: true,
+    voice: {
+      enabled: true,
+      baseUrl: "",
+      provider: "deepseek",
+      model: "",
+      apiKey: "",
+      timeoutSec: 90,
+      maxSeconds: 120,
+    },
     memory: { enabled: true, inject: true, layered: true, injectMaxChars: 8000, maxBytes: 1024 * 1024, order: 0.5 },
     private: {
       enabled: true,
@@ -183,6 +214,7 @@ export function normalizeConfig(input: unknown): WechatConnecterConfig {
     private: { ...base.private, ...(isObj(u.private) ? u.private : {}) },
     group: { ...base.group, ...(isObj(u.group) ? u.group : {}) },
     humanize: { ...base.humanize, ...(isObj(u.humanize) ? u.humanize : {}) },
+    voice: { ...base.voice, ...(isObj(u.voice) ? u.voice : {}) },
     memory: { ...base.memory, ...(isObj(u.memory) ? u.memory : {}) },
     persona: { ...base.persona, ...(isObj(u.persona) ? u.persona : {}) },
     github: { ...base.github, ...(isObj(u.github) ? u.github : {}) },

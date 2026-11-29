@@ -2,7 +2,7 @@
 
 import { spawn } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 import { homedir } from "node:os";
 import type { WechatConnecterConfig } from "./config";
 
@@ -48,12 +48,37 @@ async function probePythonVersion(python: string): Promise<string | null> {
   return version || null;
 }
 
+/** Resolve the DSH-bundled Python (primary-runtime), or null when not found. */
+function resolveDshPython(): string | null {
+  // 1. DSH_PRIMARY_RUNTIME 环境变量（DSH 主进程设置，指向 resources/runtime/primary-runtime）。
+  const runtimeDir = process.env.DSH_PRIMARY_RUNTIME;
+  if (runtimeDir) {
+    const py = join(runtimeDir, "dependencies", "python", "python.exe");
+    if (existsSync(py)) return py;
+  }
+  // 2. 从 process.execPath 推导（插件宿主半跑在 DSH 进程内，execPath 即 DeepSeek Harness.exe）。
+  try {
+    const py = join(
+      dirname(process.execPath),
+      "resources", "runtime", "primary-runtime", "dependencies", "python", "python.exe",
+    );
+    if (existsSync(py)) return py;
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
 /** Discover candidate Python interpreters, best first. */
 export function discoverPythonCandidates(): string[] {
   const candidates: string[] = [];
 
-  // 1. WorkBuddy-bundled Python (3.13.x) — avoids the py-launcher 3.15
-  //    prebuilt-wheel problem for zstandard and friends.
+  // 1. DSH 自带 Python（优先，与 DSH 运行环境一致）。
+  const dshPython = resolveDshPython();
+  if (dshPython) candidates.push(dshPython);
+
+  // 2. WorkBuddy-bundled Python (3.13.x) — 兜底，避免 py-launcher 3.15 的
+  //    prebuilt-wheel 问题。
   const wbRoot = join(homedir(), ".workbuddy", "binaries", "python", "versions");
   if (existsSync(wbRoot)) {
     try {
@@ -70,7 +95,7 @@ export function discoverPythonCandidates(): string[] {
     }
   }
 
-  // 2. `python` on PATH.
+  // 3. `python` on PATH（最后兜底）。
   candidates.push("python");
 
   return candidates;
@@ -138,10 +163,13 @@ export async function installDeps(
   onLog(`[deps] 使用解释器: ${python}`);
   onLog(`[deps] 安装 wechatauto-replica==${WECHATAUTO_VERSION} …`);
 
+  // 云端 ASR 只用 Python 标准库（urllib）发请求，无需额外语音依赖。
+  const packages = [`wechatauto-replica==${WECHATAUTO_VERSION}`];
+
   return new Promise((resolve) => {
     const child = spawn(
       python,
-      ["-m", "pip", "install", "--upgrade", `wechatauto-replica==${WECHATAUTO_VERSION}`],
+      ["-m", "pip", "install", "--upgrade", ...packages],
       { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
     );
     child.stdout.on("data", (d: Buffer) => onLog(d.toString().trimEnd()));

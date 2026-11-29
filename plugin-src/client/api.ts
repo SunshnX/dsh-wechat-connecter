@@ -28,6 +28,16 @@ export interface Config {
   workspace: string;
   scheduledDelivery: boolean;
   autoRenameTitle: boolean;
+  voiceRecognition: boolean;
+  voice: {
+    enabled: boolean;
+    baseUrl: string;
+    provider: "deepseek" | "openai";
+    model: string;
+    apiKey: string;
+    timeoutSec: number;
+    maxSeconds: number;
+  };
   memory: {
     enabled: boolean;
     inject: boolean;
