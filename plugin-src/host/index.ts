@@ -22,7 +22,7 @@ import { createSessionMapStore, type SessionMapStore, type PeerType } from "./se
 import { activePersonaText, PERSONA_SECTION_NAME, PERSONA_SECTION_ORDER } from "./persona";
 import { humanizeReply, shouldReply } from "./reply";
 import { BridgeProcess, type InboundMessage, type LogLine } from "./bridge";
-import { checkDeps, installDeps, resolvePython } from "./deps";
+import { checkDeps, installDeps, resolvePython, type DepsProgress } from "./deps";
 import { installMemory } from "./memory";
 
 const name = "dsh-wechat-connecter";
@@ -171,6 +171,7 @@ function apply(ctx: any, _config: unknown) {
   const lastReplied = new Map<string, number>();
   let depsInstalling = false;
   let depsResult: { ok: boolean; message: string } | null = null;
+  let depsProgress: DepsProgress | null = null;
 
   const log = (level: LogLine["level"], text: string) => bridge.log(level, text);
   const truncate = (text: string, max = 120) => (text.length > max ? `${text.slice(0, max)}…` : text);
@@ -521,11 +522,15 @@ function apply(ctx: any, _config: unknown) {
   }
 
   function buildInboundText(peerType: PeerType, msg: InboundMessage): string {
+    // 语音消息：明确告诉模型这是语音转文字，避免模型把转写当成用户手打的字面量。
+    // 识别失败时 content 仍是「[语音]」占位，不再重复加前缀。
+    const isVoice = msg.messageType === "语音";
+    const body = isVoice && msg.content !== "[语音]" ? `[语音消息] ${msg.content}` : msg.content;
     if (peerType === "group") {
       const sender = msg.senderName || msg.senderId || "群友";
-      return `[群聊消息] ${sender} 说：${msg.content}`;
+      return `[群聊消息] ${sender} 说：${body}`;
     }
-    return msg.content;
+    return body;
   }
 
   function handleInbound(msg: InboundMessage) {
@@ -643,6 +648,7 @@ function apply(ctx: any, _config: unknown) {
               enabled: store.config.enabled,
               depsInstalling,
               depsResult,
+              depsProgress,
               config: store.config,
             },
           };
@@ -668,7 +674,14 @@ function apply(ctx: any, _config: unknown) {
           if (depsInstalling) return { ok: true, value: { running: true, message: "依赖安装进行中…" } };
           depsInstalling = true;
           depsResult = null;
-          void installDeps(store.config, (line) => log("info", line)).then((result) => {
+          depsProgress = { percent: -1, phase: "准备中", line: "", done: false };
+          // pip 原始输出不刷进全局日志区（用户只要最新一条），只更新进度快照。
+          void installDeps(
+            store.config,
+            () => undefined,
+            (p) => { depsProgress = p; },
+          ).then((result) => {
+            log("info", `[${name}] 依赖安装${result.ok ? "完成" : "失败"}：${result.message}`);
             depsInstalling = false;
             depsResult = result;
           });

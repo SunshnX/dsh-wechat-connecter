@@ -14,6 +14,7 @@ export interface BridgeStatus {
   enabled: boolean;
   depsInstalling: boolean;
   depsResult: { ok: boolean; message: string } | null;
+  depsProgress: { percent: number; phase: string; line: string; done: boolean } | null;
   config: Config;
 }
 

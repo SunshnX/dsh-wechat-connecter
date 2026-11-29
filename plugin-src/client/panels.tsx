@@ -91,6 +91,19 @@ const CSS = `
 
 .wc-error{font-size:12px;color:var(--dsw-alias-state-error-primary,#f85149)}
 .wc-success{font-size:12px;color:var(--dsw-alias-state-success-primary,#3fb950)}
+
+/* 顶栏分段 tab（对齐壁纸引擎风格） */
+.wc-tabs{display:flex;align-items:center;gap:4px;background:var(--dsw-alias-bg-layer-2,rgba(255,255,255,.03));border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.08));border-radius:10px;padding:4px;overflow-x:auto}
+.wc-tab{border:0;background:transparent;color:var(--dsw-alias-label-secondary,#c9c9c9);font:inherit;font-size:13px;padding:7px 16px;border-radius:7px;cursor:pointer;white-space:nowrap;transition:all .15s;flex-shrink:0}
+.wc-tab:hover{color:var(--dsw-alias-label-primary,#e6e6e6);background:var(--dsw-alias-bg-layer-3,rgba(255,255,255,.05))}
+.wc-tab-active{background:var(--dsw-alias-bg-layer-4,rgba(255,255,255,.12));color:var(--dsw-alias-label-primary,#e6e6e6);font-weight:600;box-shadow:0 1px 3px rgba(0,0,0,.2)}
+.wc-pane{display:flex;flex-direction:column;gap:16px}
+
+/* 依赖安装进度 */
+.wc-progress-wrap{display:flex;flex-direction:column;gap:6px;margin-top:4px}
+.wc-progress-track{height:6px;border-radius:999px;background:var(--dsw-alias-bg-layer-3,rgba(255,255,255,.08));overflow:hidden}
+.wc-progress-fill{height:100%;border-radius:999px;background:var(--dsw-alias-state-business-primary,#3964fe);transition:width .25s}
+.wc-progress-line{font-size:11px;font-family:ui-monospace,Consolas,monospace;color:var(--dsw-alias-label-tertiary,#8a8a8a);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 `;
 
 function injectCss() {
@@ -167,6 +180,8 @@ export function WechatPanel(props: { api: Api }) {
   const [updateResult, setUpdateResult] = React.useState<any>(null);
   const [sessions, setSessions] = React.useState<SessionBinding[]>([]);
   const [models, setModels] = React.useState<ModelListResult | null>(null);
+  const [depsProgress, setDepsProgress] = React.useState<{ percent: number; phase: string; line: string; done: boolean } | null>(null);
+  const [activeTab, setActiveTab] = React.useState<string>("bridge");
   const logBox = React.useRef<HTMLDivElement | null>(null);
 
   // -- workspace state --
@@ -188,6 +203,7 @@ export function WechatPanel(props: { api: Api }) {
       setLastError(s.lastError);
       setConfig(s.config);
       setDepsInstalling(s.depsInstalling);
+      setDepsProgress(s.depsProgress ?? null);
     } catch {
       /* transient */
     }
@@ -319,12 +335,54 @@ export function WechatPanel(props: { api: Api }) {
     setPersonaNotice(null);
   };
 
+  const tabs = [
+    { key: "bridge", label: "桥接" },
+    { key: "reply", label: "回复" },
+    { key: "session", label: "会话" },
+    { key: "persona", label: "人设" },
+    { key: "workspace", label: "工作区" },
+    { key: "update", label: "更新" },
+  ];
+
+  // 安装进度展示：只显示最新一条日志 + 进度条。
+  const installProgress = depsInstalling && depsProgress
+    ? h(
+        "div",
+        { className: "wc-progress-wrap" },
+        h(
+          "div",
+          { className: "wc-progress-track" },
+          h("div", {
+            className: "wc-progress-fill",
+            style: { width: `${Math.max(0, depsProgress.percent)}%` },
+          }),
+        ),
+        h("span", { className: "wc-progress-line" },
+          `${depsProgress.percent >= 0 ? depsProgress.percent + "%" : "…"} ${depsProgress.phase}${depsProgress.line ? " · " + depsProgress.line : ""}`),
+      )
+    : null;
+
   return h(
     "div",
     { className: "wc-root" },
 
-    // -- 桥接状态 --
+    // -- 顶栏 tab --
     h(
+      "div",
+      { className: "wc-tabs", role: "tablist" },
+      ...tabs.map((t) =>
+        h("button", {
+          key: t.key,
+          role: "tab",
+          className: "wc-tab" + (activeTab === t.key ? " wc-tab-active" : ""),
+          "aria-selected": activeTab === t.key,
+          onClick: () => setActiveTab(t.key),
+        }, t.label),
+      ),
+    ),
+
+    // -- 桥接状态（bridge tab）--
+    activeTab === "bridge" && h(
       "div",
       { className: "wc-card" },
       h("div", { className: "wc-card-title" }, "桥接状态"),
@@ -341,10 +399,11 @@ export function WechatPanel(props: { api: Api }) {
       depsInfo
         ? h("p", { className: "wc-hint" }, `Python: ${depsInfo.python || "—"} ｜ wechatauto: ${depsInfo.wechatautoVersion || "未安装"}`)
         : null,
+      installProgress,
     ),
 
-    // -- 回复设置 --
-    h(
+    // -- 回复设置（reply tab）--
+    activeTab === "reply" && h(
       "div",
       { className: "wc-card" },
       h("div", { className: "wc-card-title" }, "回复设置"),
@@ -500,8 +559,8 @@ export function WechatPanel(props: { api: Api }) {
         : null,
     ),
 
-    // -- 工作区 --
-    h(
+    // -- 工作区（workspace tab）--
+    activeTab === "workspace" && h(
       "div",
       { className: "wc-card" },
       h("div", { className: "wc-card-title" }, "工作区"),
@@ -534,8 +593,8 @@ export function WechatPanel(props: { api: Api }) {
       ),
     ),
 
-    // -- 更新 --
-    h(
+    // -- 更新（update tab）--
+    activeTab === "update" && h(
       "div",
       { className: "wc-card" },
       h("div", { className: "wc-card-title" }, "更新"),
@@ -550,8 +609,8 @@ export function WechatPanel(props: { api: Api }) {
         : null,
     ),
 
-    // -- 会话绑定 --
-    h(
+    // -- 会话绑定（session tab）--
+    activeTab === "session" && h(
       "div",
       { className: "wc-card" },
       h("div", { className: "wc-card-title" }, `会话绑定（${sessions.length}）`),
@@ -586,8 +645,8 @@ export function WechatPanel(props: { api: Api }) {
         : null,
     ),
 
-    // -- 人设管理 --
-    h(
+    // -- 人设管理（persona tab）--
+    activeTab === "persona" && h(
       "div",
       { className: "wc-card" },
       h("div", { className: "wc-card-title" }, "人设管理"),
@@ -648,8 +707,8 @@ export function WechatPanel(props: { api: Api }) {
           ),
     ),
 
-    // -- 实时日志 --
-    h(
+    // -- 实时日志（bridge tab）--
+    activeTab === "bridge" && h(
       "div",
       { className: "wc-card" },
       h(

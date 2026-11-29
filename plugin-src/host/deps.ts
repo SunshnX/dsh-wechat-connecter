@@ -150,10 +150,54 @@ export async function checkDeps(config: WechatConnecterConfig): Promise<DepCheck
   };
 }
 
-/** Install bridge dependencies (best-effort streaming to a logger callback). */
+export interface DepsProgress {
+  /** 0-100；-1 表示尚未开始/未知。 */
+  percent: number;
+  /** 阶段描述，如「下载 wechatauto-replica」。 */
+  phase: string;
+  /** 最新一行 pip 输出。 */
+  line: string;
+  done: boolean;
+}
+
+/** Parse one pip output chunk into a progress snapshot. */
+function parsePipProgress(chunk: string, prev: DepsProgress): DepsProgress {
+  const next: DepsProgress = { ...prev };
+  // pip 进度条用 \r 刷新，日志用 \n；两种都当作行分隔。
+  const lines = chunk.split(/[\r\n]+/).map((s) => s.trim()).filter(Boolean);
+  for (const raw of lines) {
+    next.line = raw.slice(0, 240);
+    if (/^Collecting /i.test(raw)) {
+      next.phase = "收集依赖";
+      if (next.percent < 0) next.percent = 5;
+    } else if (/^Downloading /i.test(raw)) {
+      next.phase = "下载依赖";
+      if (next.percent < 10) next.percent = 10;
+    } else if (/^Installing collected packages/i.test(raw)) {
+      next.phase = "安装依赖";
+      next.percent = 88;
+    } else if (/^Successfully installed/i.test(raw)) {
+      next.phase = "完成";
+      next.percent = 100;
+    } else if (/^ERROR:/i.test(raw)) {
+      next.phase = "失败";
+    }
+    // pip 进度条："1.2/1.2 MB 3.4 MB/s" —— 取 x/y 算百分比。
+    const m = raw.match(/([\d.]+)\s*\/\s*([\d.]+)\s*(?:MB|kB|B\b)/i);
+    if (m) {
+      const total = Number(m[2]);
+      const done = Number(m[1]);
+      if (total > 0) next.percent = Math.min(85, Math.round((done / total) * 80) + 10);
+    }
+  }
+  return next;
+}
+
+/** Install bridge dependencies (best-effort streaming to callbacks). */
 export async function installDeps(
   config: WechatConnecterConfig,
   onLog: (line: string) => void,
+  onProgress?: (p: DepsProgress) => void,
 ): Promise<{ ok: boolean; python: string; message: string }> {
   const resolved = await resolvePython(config);
   if (!resolved) {
@@ -165,22 +209,32 @@ export async function installDeps(
 
   // 云端 ASR 只用 Python 标准库（urllib）发请求，无需额外语音依赖。
   const packages = [`wechatauto-replica==${WECHATAUTO_VERSION}`];
+  let progress: DepsProgress = { percent: -1, phase: "准备中", line: "", done: false };
+  onProgress?.({ ...progress });
 
   return new Promise((resolve) => {
     const child = spawn(
       python,
-      ["-m", "pip", "install", "--upgrade", ...packages],
+      ["-m", "pip", "install", "--upgrade", "--progress-bar=on", ...packages],
       { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
     );
-    child.stdout.on("data", (d: Buffer) => onLog(d.toString().trimEnd()));
-    child.stderr.on("data", (d: Buffer) => onLog(d.toString().trimEnd()));
+    const handle = (d: Buffer) => {
+      const text = d.toString();
+      onLog(text.trimEnd());
+      progress = parsePipProgress(text, progress);
+      onProgress?.({ ...progress });
+    };
+    child.stdout.on("data", handle);
+    child.stderr.on("data", handle);
     child.on("error", (error) => {
       onLog(`[deps] 安装失败: ${error}`);
+      onProgress?.({ ...progress, phase: "失败", line: String(error), done: true });
       resolve({ ok: false, python, message: String(error) });
     });
     child.on("close", (code) => {
       const ok = code === 0;
       onLog(`[deps] pip install ${ok ? "完成" : `失败（退出码 ${code}）`}`);
+      onProgress?.({ ...progress, percent: ok ? 100 : progress.percent, phase: ok ? "完成" : "失败", done: true });
       resolve({
         ok,
         python,
