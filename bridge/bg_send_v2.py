@@ -435,7 +435,7 @@ def _chat_is_target(current, aliases) -> bool:
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
-def send_background_v2(who: str, text: str, db=None, gui=None, log=None) -> tuple:
+def send_background_v2(who: str, text: str, db=None, gui=None, log=None, shown: str = "") -> tuple:
     """零焦点后台发送一条消息。返回 (ok, reason)。"""
     log = log or (lambda *_a, **_k: None)
 
@@ -444,19 +444,16 @@ def send_background_v2(who: str, text: str, db=None, gui=None, log=None) -> tupl
         if not hwnd:
             return False, "no_window"
 
-        # 目标会话的候选名（wxid 本身 + 昵称/备注/微信号）
-        aliases = [who]
+        # 目标会话的候选名（昵称/备注/微信号；群聊含成员拼接名）。
+        # 微信 UI 不认 wxid / 群 id，必须用可搜索的会话名。
         try:
-            if db is not None:
-                for hit in (db.search_contact(who) or []):
-                    for k in (hit.get("remark"), hit.get("nick_name")):
-                        if k and k not in aliases:
-                            aliases.append(k)
-                nick = db.get_nickname(who)
-                if nick and nick not in aliases:
-                    aliases.append(nick)
+            from chat_names import resolve_chat_names
+
+            aliases = resolve_chat_names(db, who, shown=shown)
         except Exception:
-            pass
+            aliases = [who]
+        if not aliases:
+            return False, "chat_name_unresolved"
 
         # 0) 物化控件树。
         #    缩到托盘时树是「0-1 节点空壳」：ShowWindow 只恢复窗口框，Qt 渲染面

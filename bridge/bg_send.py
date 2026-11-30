@@ -49,8 +49,13 @@ def _post_text(hwnd: int, text: str) -> bool:
     return True
 
 
-def send_background(gui, who: str, text: str) -> bool:
-    """后台发送 `text` 给 `who`。失败返回 False，调用方回退前台通道。"""
+def send_background(gui, who: str, text: str, names=None) -> bool:
+    """后台发送 `text` 给 `who`。失败返回 False，调用方回退前台通道。
+
+    names: 可选的 UI 可搜索会话名候选（由 chat_names.resolve_chat_names 解析）；
+           缺省则只用 who（wxid 通常搜不到）。
+    """
+    names = list(names or [who])
     try:
         uia = gui._get_uia()  # noqa: SLF001
         if uia is None:
@@ -58,10 +63,19 @@ def send_background(gui, who: str, text: str) -> bool:
         # 已是当前会话则跳过 open_chat（侧栏搜索+点击+固定等待是主要耗时点），
         # 连续发送同一会话（拆分多条气泡/连续对话）时只有第一条需要打开会话。
         try:
-            already = gui._chat_is_open(who)  # noqa: SLF001
+            already = any(gui._chat_is_open(nm) for nm in names)  # noqa: SLF001
         except Exception:  # noqa: BLE001
             already = False
-        if not already and not gui.open_chat(who):
+        opened = already
+        if not opened:
+            for nm in names:
+                try:
+                    if gui.open_chat(nm):
+                        opened = True
+                        break
+                except Exception:  # noqa: BLE001
+                    continue
+        if not opened:
             return False
         element = uia._chat_input()  # noqa: SLF001
         if element is None:

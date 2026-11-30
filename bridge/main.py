@@ -160,6 +160,8 @@ class WeChatRuntime:
         self._listener = None
         self._send_lock = threading.Lock()
         self._gui = None
+        # peer → 入站时捕获的显示名，供发送时解析 UI 可搜索名。
+        self._peer_names: dict[str, str] = {}
 
     # -- receive -----------------------------------------------------------
     def start_listener(self, interval: float = 0.5) -> None:
@@ -214,6 +216,8 @@ class WeChatRuntime:
             is_at = self._detect_at(content, username)
             # 会话标题用：备注/昵称优先，查不到再退回 wxid。
             display_name = self._display_name(username)
+            if display_name and display_name != username:
+                self._peer_names[username] = display_name
             sender_name = self._display_name(sender_username) if sender_username else ""
             emit(
                 "message",
@@ -232,12 +236,20 @@ class WeChatRuntime:
             log("error", f"处理消息回调异常：{exc}")
 
     def _display_name(self, username: str) -> str:
-        """备注 > 昵称 > 群名 > wxid；失败回退 wxid，绝不让标题查询拖垮收消息。"""
+        """备注 > 昵称 > 群名/成员名 > wxid；失败回退 wxid，绝不让标题查询拖垮收消息。"""
         if not username:
             return ""
         try:
             name = str(self.db.get_nickname(username) or "").strip()
-            return name or username
+            if name and name != username:
+                return name
+            # 群聊数据库常无群名 → 用成员拼接名（与微信侧栏显示一致）。
+            if str(username).lower().endswith("@chatroom"):
+                from chat_names import resolve_chat_names
+                names = resolve_chat_names(self.db, username)
+                if names:
+                    return names[0]
+            return username
         except Exception:  # noqa: BLE001
             return username
 
@@ -276,6 +288,32 @@ class WeChatRuntime:
                 pass
         return self._gui
 
+    def open_chat_resolved(self, gui, who: str) -> bool:
+        """用可搜索的会话名打开目标聊天（wxid/群 id 直接搜会失败）。"""
+        from chat_names import resolve_chat_names
+
+        # 带上入站时捕获的显示名（若有），优先用它匹配。
+        shown = getattr(self, "_peer_names", {}).get(who, "")
+        names = resolve_chat_names(self.db, who, shown=shown)
+        if not names:
+            log("warn", f"无法解析会话名（{who}），放弃打开聊天")
+            return False
+        # 已是当前会话（任意候选名匹配）则跳过。
+        try:
+            for nm in names:
+                if gui._chat_is_open(nm):
+                    return True
+        except Exception:  # noqa: BLE001
+            pass
+        for nm in names:
+            try:
+                if gui.open_chat(nm):
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+        log("warn", f"所有候选名都打不开会话：{names}")
+        return False
+
     def send_text(self, who: str, text: str, mode: str = "auto") -> None:
         with self._send_lock:
             try:
@@ -292,11 +330,7 @@ class WeChatRuntime:
     def _send_front(self, who: str, text: str) -> None:
         gui = self._get_gui()
         # 已是当前会话则跳过 open_chat（侧栏搜索+点击+固定等待是主要耗时点）。
-        try:
-            already = gui._chat_is_open(who)
-        except Exception:  # noqa: BLE001
-            already = False
-        if not already and not gui.open_chat(who):
+        if not self.open_chat_resolved(gui, who):
             log("warn", f"[front] 打开会话失败：{who}")
             return
         # 快速路径：复用上次成功发送缓存的输入框坐标，不再重新探测。
@@ -317,7 +351,9 @@ class WeChatRuntime:
             from bg_send_v2 import send_background_v2
 
             ok, reason = send_background_v2(
-                who, text, db=self.db, log=lambda m: log("info", m))
+                who, text, db=self.db, log=lambda m: log("info", m),
+                shown=getattr(self, "_peer_names", {}).get(who, ""),
+            )
             if ok:
                 return True
             log("info", f"bgv2 发送失败（{reason}），回退 v1")
@@ -326,8 +362,10 @@ class WeChatRuntime:
         # v1：UIA 拿输入框句柄 + PostMessage（尽力而为）
         try:
             from bg_send import send_background  # noqa: PLC0415
+            from chat_names import resolve_chat_names  # noqa: PLC0415
 
-            return send_background(self._get_gui(), who, text)
+            return send_background(self._get_gui(), who, text,
+                                   names=resolve_chat_names(self.db, who))
         except Exception as exc:  # noqa: BLE001
             log("debug", f"后台发送通道不可用：{exc}")
             return False
