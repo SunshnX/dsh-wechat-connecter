@@ -288,23 +288,37 @@ class WeChatRuntime:
                 pass
         return self._gui
 
-    def open_chat_resolved(self, gui, who: str) -> bool:
-        """用可搜索的会话名打开目标聊天（wxid/群 id 直接搜会失败）。"""
+    def _names_for(self, who: str) -> list[str]:
+        """目标会话的 UI 可搜索名候选（带入站捕获的显示名）。"""
         from chat_names import resolve_chat_names
 
-        # 带上入站时捕获的显示名（若有），优先用它匹配。
         shown = getattr(self, "_peer_names", {}).get(who, "")
-        names = resolve_chat_names(self.db, who, shown=shown)
+        return resolve_chat_names(self.db, who, shown=shown)
+
+    def open_chat_resolved(self, gui, who: str) -> bool:
+        """切到目标会话（wxid 需解析成 UI 名）。严格匹配，绝不发错人。"""
+        from chat_match import any_chat_name_matches
+
+        names = self._names_for(who)
         if not names:
             log("warn", f"无法解析会话名（{who}），放弃打开聊天")
             return False
-        # 已是当前会话（任意候选名匹配）则跳过。
+
+        # 读当前会话显示名，严格相等才算「已在目标」。
         try:
-            for nm in names:
-                if gui._chat_is_open(nm):
-                    return True
+            uia = gui._get_uia()
+            current = uia.current_chat() if uia is not None else None
         except Exception:  # noqa: BLE001
-            pass
+            current = None
+        if current and any_chat_name_matches(current, names):
+            return True
+
+        # 若刚切换过会话，清空输入框坐标缓存（跨会话复用旧坐标会打错窗口）。
+        if not (current and any_chat_name_matches(current, names)):
+            try:
+                gui._last_input_box = None
+            except Exception:  # noqa: BLE001
+                pass
         for nm in names:
             try:
                 if gui.open_chat(nm):
@@ -332,6 +346,16 @@ class WeChatRuntime:
         # 已是当前会话则跳过 open_chat（侧栏搜索+点击+固定等待是主要耗时点）。
         if not self.open_chat_resolved(gui, who):
             log("warn", f"[front] 打开会话失败：{who}")
+            return
+        # 最后防线：输入前再读一次当前会话，严格确认是目标，防止发错人。
+        from chat_match import any_chat_name_matches
+        try:
+            uia = gui._get_uia()
+            current = uia.current_chat() if uia is not None else None
+        except Exception:  # noqa: BLE001
+            current = None
+        if current and not any_chat_name_matches(current, self._names_for(who)):
+            log("warn", f"[front] 当前会话 {current!r} 与目标 {who} 不符，放弃发送")
             return
         # 快速路径：复用上次成功发送缓存的输入框坐标，不再重新探测。
         box = getattr(gui, "_last_input_box", None)

@@ -60,10 +60,14 @@ def send_background(gui, who: str, text: str, names=None) -> bool:
         uia = gui._get_uia()  # noqa: SLF001
         if uia is None:
             return False
-        # 已是当前会话则跳过 open_chat（侧栏搜索+点击+固定等待是主要耗时点），
-        # 连续发送同一会话（拆分多条气泡/连续对话）时只有第一条需要打开会话。
+        # 已是当前会话才跳过 open_chat；严格匹配，避免群成员名与私聊名
+        # 互为子串时误判「已在目标」而发错人。
         try:
-            already = any(gui._chat_is_open(nm) for nm in names)  # noqa: SLF001
+            from chat_match import any_chat_name_matches
+
+            uia = gui._get_uia()  # noqa: SLF001
+            current = uia.current_chat() if uia is not None else None
+            already = bool(current) and any_chat_name_matches(current, names)
         except Exception:  # noqa: BLE001
             already = False
         opened = already
@@ -77,6 +81,13 @@ def send_background(gui, who: str, text: str, names=None) -> bool:
                     continue
         if not opened:
             return False
+        # 最后防线：输入前再确认当前会话确实是目标（严格相等），防止发错人。
+        try:
+            now = uia.current_chat()
+            if now and not any_chat_name_matches(now, names):
+                return False
+        except Exception:  # noqa: BLE001
+            return False  # 读不到当前会话就别冒险发
         element = uia._chat_input()  # noqa: SLF001
         if element is None:
             return False

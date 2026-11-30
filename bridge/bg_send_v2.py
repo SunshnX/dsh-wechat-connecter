@@ -423,13 +423,14 @@ def _open_chat(hwnd: int, info: dict, who: str, aliases) -> bool:
 
 
 def _chat_is_target(current, aliases) -> bool:
-    cur = _norm_chat_name(current)
-    if not cur:
-        return False
-    for a in aliases:
-        if a and (cur == a or a in cur or cur in a):
-            return True
-    return False
+    # 严格相等：禁用子串包含，否则「七海」会误配到群「SunshnX、七海」→ 发错人。
+    try:
+        from chat_match import any_chat_name_matches
+
+        return any_chat_name_matches(current, aliases)
+    except Exception:
+        cur = _norm_chat_name(current)
+        return bool(cur) and cur in {_norm_chat_name(a) for a in aliases if a}
 
 
 # ---------------------------------------------------------------------------
@@ -477,6 +478,12 @@ def send_background_v2(who: str, text: str, db=None, gui=None, log=None, shown: 
         if not _open_chat(hwnd, info, who, aliases):
             return False, "chat_not_found"
         info = _read_ui(hwnd)  # 切过会话要重读（按钮位置会变）
+
+        # 最后防线：打字前再确认当前会话确实是目标（严格相等）。
+        # 若 open_chat 点了但没切成（或点错行），这里会拦下，绝不发错人。
+        if info["chat"] and not _chat_is_target(info["chat"], aliases):
+            log("bgv2：切会话后当前是 %r，与候选 %r 不符，放弃发送" % (info["chat"], aliases))
+            return False, "chat_mismatch"
 
         # 3) 找输入框 + 发送按钮
         if info["edit"] is None:
