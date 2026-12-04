@@ -1,0 +1,108 @@
+# -*- coding: utf-8 -*-
+"""把微信 appmsg XML（类型 49 文件/链接/卡片）解析成人类可读文本。
+
+微信转发链接、小程序、群邀请、引用回复都存成 appmsg XML，原始 XML 模型
+根本读不懂。这里对齐 whale_girl.receiver_mixin 的解析策略，收敛成一行可读文本：
+
+  - 群邀请（title=邀请你加入群聊）→「邀请你加入群聊 <群名>（来自 <邀请人>）」
+  - 普通链接/小程序 →「分享了一个链接：<标题> <url>」
+  - 视频号卡片 → 返回 None（装死不回，避免瞎猜）
+  - 引用回复 →「（引用 <某人>「<原话>」）<新说的话>」
+  - 拍一拍 →「<谁>拍了拍<谁>」
+
+返回 None 表示这条消息没有可读正文，调用方应跳过。
+"""
+
+from __future__ import annotations
+
+import html
+import re
+
+_URL_RE = re.compile(r"<url>(.*?)</url>", re.S)
+_TITLE_RE = re.compile(r"<title>(.*?)</title>", re.S)
+_DES_RE = re.compile(r"<des>(.*?)</des>", re.S)
+_TYPE_RE = re.compile(r"<type>(\d+)</type>")
+_DISPLAYNAME_RE = re.compile(r"<displayname>(.*?)</displayname>", re.S)
+
+
+def _strip_cdata(value: str) -> str:
+    v = html.unescape(value or "").strip()
+    # 剥掉 <![CDATA[ ... ]]> 包裹。
+    if v.startswith("<![CDATA[") and v.endswith("]]>"):
+        v = v[len("<![CDATA["):-len("]]>")].strip()
+    return v
+
+
+def _xml_text(pattern: re.Pattern, content: str) -> str:
+    m = pattern.search(content)
+    return _strip_cdata(m.group(1)) if m else ""
+
+
+def parse_appmsg(content: str) -> str | None:
+    """解析一条 appmsg XML，返回可读文本或 None（无正文/视频号等应装死）。"""
+    raw = str(content or "")
+    if "<appmsg" not in raw and "<msg>" not in raw:
+        return None
+
+    low = raw.lower()
+    title = _xml_text(_TITLE_RE, raw)
+    url = _xml_text(_URL_RE, raw)
+    des = _xml_text(_DES_RE, raw)
+    typ = _xml_text(_TYPE_RE, raw)
+
+    # 视频号卡片：装死，不识别不回。
+    if "finderfeed" in low or typ == "51" or ("视频号" in title and url):
+        return None
+
+    # 引用回复（refermsg 存在）：拆出被引用原话 + 新打的字。
+    if "<refermsg>" in raw:
+        quoted_by = _xml_text(_DISPLAYNAME_RE, raw)
+        qm = re.search(r"<refermsg>.*?</refermsg>", raw, re.S)
+        quoted = ""
+        if qm:
+            cm = re.search(r"<content>(.*?)</content>", qm.group(0), re.S)
+            if cm:
+                quoted = _strip_cdata(cm.group(1))
+        # 新打的字在 </msg> 之后
+        tail = html.unescape(raw.rsplit("</msg>", 1)[-1]).strip() if "</msg>" in raw else ""
+        reply = tail or title
+        parts = []
+        if quoted:
+            parts.append(f"（引用{quoted_by or '对方'}「{quoted}」）")
+        if reply:
+            parts.append(reply)
+        return "".join(parts) if parts else None
+
+    # 拍一拍（appmsg 无 url，标题含「拍了拍」）。
+    if "拍了拍" in raw:
+        return title or des or None
+
+    # 群邀请：title=邀请你加入群聊，des 里带邀请人和群名。
+    if title == "邀请你加入群聊" or "addchatroombyinvite" in url:
+        # des 形如：「"某某"邀请你加入群聊"群名"，进入可查看详情。」
+        # 引号可能是中文「」或英文 ""。
+        inviter = ""
+        group = ""
+        m = re.search(r'["「]([^"」]+)["」]邀请你加入群聊', des)
+        if m:
+            inviter = m.group(1).strip()
+        g = re.search(r'邀请你加入群聊["「]([^"」]+)["」]', des)
+        if g:
+            group = g.group(1).strip()
+        result = "邀请你加入群聊"
+        if group:
+            result += f"「{group}」"
+        if inviter:
+            result += f"（来自 {inviter}）"
+        return result
+
+    # 普通链接 / 小程序卡片。
+    if url:
+        t = (title or "")[:60]
+        return f"分享了一个链接：{t} {url}".strip()
+
+    # 有标题无链接（如一些系统卡片）。
+    if title:
+        return title[:120]
+
+    return None

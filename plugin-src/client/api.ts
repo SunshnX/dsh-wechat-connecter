@@ -57,6 +57,7 @@ export interface Config {
     requireAt: boolean;
     triggerWords: string[];
     topicContinuation: boolean;
+    batchMaxWaitMs: number;
   };
   humanize: {
     splitLongReply: boolean;
@@ -67,6 +68,7 @@ export interface Config {
     typingDelay: boolean;
     typingDelayPerCharMs: number;
     typingDelayMaxMs: number;
+    mergeWindowMs: number;
   };
   persona: {
     active: string;
@@ -159,6 +161,15 @@ export class Api {
   }
   installDeps(): Promise<{ running: boolean; message: string }> {
     return this.call("bridge.deps.install");
+  }
+  sendActive(peer: string, text: string): Promise<{ sent: boolean }> {
+    return this.call("bridge.sendActive", { peer, text });
+  }
+  listMoments(limit = 20): Promise<any[]> {
+    return this.call("moments.list", { limit });
+  }
+  interactMoment(publisher: string, keyword: string, action: string, content = ""): Promise<{ result: string }> {
+    return this.call("moments.interact", { publisher, keyword, action, content });
   }
   getConfig(): Promise<Config> {
     return this.call("config.get");

@@ -15,6 +15,7 @@ export function createMemoryLayout(
 ): {
   writeTarget(scope: string, opts: { layered: boolean; topic: string }): MemoryTarget;
   readChain(scopes: string[], opts: { layered: boolean; topic: string }): MemoryChain;
+  scopeDir(scope: string): string;
 };
 export function normalizeMemoryTopic(topic: unknown): string;
 export function retainMemoryEnds(text: string, cap: number): string;

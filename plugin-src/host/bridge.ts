@@ -33,6 +33,8 @@ export interface InboundMessage {
   messageType?: string;
   localId?: number | string;
   createTime?: number;
+  /** 合并多条消息时预拼好的入站文本（processMessage 直接用，不再二次拼装）。 */
+  prebuilt?: string;
 }
 
 export interface BridgeEvent {
@@ -61,6 +63,8 @@ export class BridgeProcess {
   onMessage: ((msg: InboundMessage) => void) | null = null;
   onStatusChange: ((status: BridgeStatus) => void) | null = null;
   onLog: ((line: LogLine) => void) | null = null;
+  /** 待响应的 stdin 请求（requestId -> resolve），用于朋友圈读取/互动等有返回值的命令。 */
+  private pendingRequests = new Map<string, (value: unknown) => void>();
 
   constructor(config: WechatConnecterConfig, bridgeDir?: string) {
     this.config = config;
@@ -163,6 +167,15 @@ export class BridgeProcess {
         case "message":
           this.onMessage?.(event as unknown as InboundMessage);
           break;
+        case "moments_result": {
+          const rid = String(event.requestId ?? "");
+          const resolver = this.pendingRequests.get(rid);
+          if (resolver) {
+            this.pendingRequests.delete(rid);
+            resolver(event);
+          }
+          break;
+        }
         case "log":
           this.pushLog(
             (["info", "warn", "error", "debug"].includes(String(event.level))
@@ -199,6 +212,26 @@ export class BridgeProcess {
       who,
       text,
       mode: mode ?? this.config.sendMode,
+    });
+  }
+
+  /** 发一条带 requestId 的命令，等待 moments_result 响应（超时 resolve undefined）。 */
+  request(command: Record<string, unknown>, timeoutMs = 30_000): Promise<unknown> {
+    const requestId = `r${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingRequests.delete(requestId);
+        resolve(undefined);
+      }, timeoutMs);
+      this.pendingRequests.set(requestId, (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      });
+      if (!this.send({ ...command, requestId })) {
+        clearTimeout(timer);
+        this.pendingRequests.delete(requestId);
+        resolve(undefined);
+      }
     });
   }
 

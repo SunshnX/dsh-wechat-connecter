@@ -182,6 +182,11 @@ export function WechatPanel(props: { api: Api }) {
   const [models, setModels] = React.useState<ModelListResult | null>(null);
   const [depsProgress, setDepsProgress] = React.useState<{ percent: number; phase: string; line: string; done: boolean } | null>(null);
   const [activeTab, setActiveTab] = React.useState<string>("bridge");
+  const [activePeer, setActivePeer] = React.useState("");
+  const [activeText, setActiveText] = React.useState("");
+  const [activeNotice, setActiveNotice] = React.useState<{ kind: "error" | "success"; text: string } | null>(null);
+  const [moments, setMoments] = React.useState<any[]>([]);
+  const [momentsNotice, setMomentsNotice] = React.useState<{ kind: "error" | "success"; text: string } | null>(null);
   const logBox = React.useRef<HTMLDivElement | null>(null);
 
   // -- workspace state --
@@ -259,6 +264,16 @@ export function WechatPanel(props: { api: Api }) {
       })
       .catch((e) => setNotice({ kind: "error", text: String(e?.message ?? e) }))
       .finally(() => setBusy(false));
+  };
+
+  const sendActiveNow = () => {
+    const peer = activePeer.trim();
+    const text = activeText.trim();
+    if (!peer || !text) return;
+    setActiveNotice(null);
+    api.sendActive(peer, text)
+      .then(() => { setActiveNotice({ kind: "success", text: "已发送" }); setActiveText(""); })
+      .catch((e) => setActiveNotice({ kind: "error", text: String(e?.message ?? e) }));
   };
 
   const patch = (p: Partial<Config>) => api.setConfig(p).then(setConfig);
@@ -341,6 +356,7 @@ export function WechatPanel(props: { api: Api }) {
     { key: "session", label: "会话" },
     { key: "persona", label: "人设" },
     { key: "workspace", label: "工作区" },
+    { key: "moments", label: "朋友圈" },
     { key: "update", label: "更新" },
   ];
 
@@ -521,6 +537,37 @@ export function WechatPanel(props: { api: Api }) {
       h(SettingRow, { title: "长回复拆成多条短气泡", desc: "像真人发微信一样分段", checked: config.humanize.splitLongReply, onChange: (v) => patch({ humanize: { ...config.humanize, splitLongReply: v } } as any) }),
       h(SettingRow, { title: "仅去掉句尾句号", desc: "其他标点保留", checked: config.humanize.stripTrailingPunct, onChange: (v) => patch({ humanize: { ...config.humanize, stripTrailingPunct: v } } as any) }),
       h(SettingRow, { title: "反鹦鹉学舌去重", desc: "不重复对方原话", checked: config.humanize.dedupeRepeat, onChange: (v) => patch({ humanize: { ...config.humanize, dedupeRepeat: v } } as any) }),
+      h(
+        "div",
+        { className: "wc-row" },
+        h(
+          "div",
+          { className: "wc-field" },
+          h("span", { className: "wc-label" }, "私聊合并窗口 (ms，0=关闭)"),
+          h("input", {
+            className: "wc-input",
+            type: "number",
+            min: 0,
+            step: 100,
+            value: config.humanize.mergeWindowMs ?? 1500,
+            onChange: (e: any) => patch({ humanize: { ...config.humanize, mergeWindowMs: Math.max(0, Number(e.target.value) || 0) } } as any),
+          }),
+        ),
+        h(
+          "div",
+          { className: "wc-field" },
+          h("span", { className: "wc-label" }, "群聊合并最大等待 (ms)"),
+          h("input", {
+            className: "wc-input",
+            type: "number",
+            min: 0,
+            step: 100,
+            value: config.group.batchMaxWaitMs ?? 5000,
+            onChange: (e: any) => patch({ group: { ...config.group, batchMaxWaitMs: Math.max(0, Number(e.target.value) || 0) } } as any),
+          }),
+        ),
+      ),
+      h("p", { className: "wc-hint" }, "对方连发多条时，等安静窗口结束再合并成一次回复，像真人一样等对方说完；语音/图片/链接不合并，立即回复。"),
       h(SettingRow, { title: "模拟真人打字延迟", desc: "发送前按字数停顿，模拟真人逐字输入", checked: config.humanize.typingDelay, onChange: (v) => patch({ humanize: { ...config.humanize, typingDelay: v } } as any) }),
       config.humanize.typingDelay
         ? h(
@@ -593,6 +640,63 @@ export function WechatPanel(props: { api: Api }) {
       ),
     ),
 
+    // -- 朋友圈（moments tab）--
+    activeTab === "moments" && h(
+      "div",
+      { className: "wc-card" },
+      h("div", { className: "wc-card-title" }, "朋友圈"),
+      h(
+        "div",
+        { className: "wc-actions" },
+        h("button", { className: "wc-btn", onClick: () => api.listMoments(20).then((list) => { setMoments(list); setMomentsNotice(null); }).catch((e) => setMomentsNotice({ kind: "error", text: String(e?.message ?? e) })) }, "读取朋友圈"),
+        momentsNotice ? h("span", { className: momentsNotice.kind === "error" ? "wc-error" : "wc-success" }, momentsNotice.text) : null,
+      ),
+      moments.length === 0
+        ? h("p", { className: "wc-hint" }, "点击「读取朋友圈」加载本地缓存的时间线（无需打开微信界面）。")
+        : h(
+            "div",
+            { className: "wc-sessions" },
+            moments.map((m) =>
+              h(
+                "div",
+                { className: "wc-session-row", key: m.id },
+                h("span", { className: "wc-session-peer" }, m.nickname),
+                h("span", { className: "wc-session-id" }, (m.text || "").slice(0, 60)),
+                m.own
+                  ? h("span", { className: "wc-hint" }, "自己")
+                  : h(
+                      "span",
+                      { className: "wc-actions" },
+                      h("button", {
+                        className: "wc-btn",
+                        title: "点赞 / 取消点赞（需微信前台）",
+                        onClick: () => {
+                          const act = m.likedByMe ? "unlike" : "like";
+                          api.interactMoment(m.nickname, (m.text || "").slice(0, 20), act)
+                            .then(() => setMomentsNotice({ kind: "success", text: "已执行" }))
+                            .catch((e) => setMomentsNotice({ kind: "error", text: String(e?.message ?? e) }));
+                        },
+                      }, m.likedByMe ? "取消赞" : "点赞"),
+                      h("button", {
+                        className: "wc-btn",
+                        title: "评论（需微信前台）",
+                        onClick: () => {
+                          const content = window.prompt("评论内容：");
+                          if (!content) return;
+                          api.interactMoment(m.nickname, (m.text || "").slice(0, 20), "comment", content)
+                            .then(() => setMomentsNotice({ kind: "success", text: "已执行" }))
+                            .catch((e) => setMomentsNotice({ kind: "error", text: String(e?.message ?? e) }));
+                        },
+                      }, "评论"),
+                    ),
+              ),
+            ),
+          ),
+      moments.length > 0
+        ? h("p", { className: "wc-hint" }, "点赞/评论需要把微信窗口置于前台，会短暂抢焦点；仅对本地缓存里能定位到的动态生效。")
+        : null,
+    ),
+
     // -- 更新（update tab）--
     activeTab === "update" && h(
       "div",
@@ -643,6 +747,48 @@ export function WechatPanel(props: { api: Api }) {
       sessions.length > 0
         ? h("p", { className: "wc-hint" }, "「清空记忆」会让该对端下次发消息时开启全新会话，此前上下文不再保留（正在回复时无法清空）。")
         : null,
+    ),
+
+    // -- 主动发消息（session tab）--
+    activeTab === "session" && h(
+      "div",
+      { className: "wc-card" },
+      h("div", { className: "wc-card-title" }, "主动发消息"),
+      h(
+        "div",
+        { className: "wc-row" },
+        h(
+          "div",
+          { className: "wc-field" },
+          h("span", { className: "wc-label" }, "目标对端（wxid，或已绑定列表里的名字）"),
+          h("input", {
+            className: "wc-input",
+            placeholder: "例如 wxid_xxx 或 48652140053@chatroom",
+            value: activePeer,
+            spellCheck: false,
+            onChange: (e: any) => setActivePeer(e.target.value),
+          }),
+        ),
+      ),
+      h(
+        "div",
+        { className: "wc-field" },
+        h("span", { className: "wc-label" }, "内容"),
+        h("input", {
+          className: "wc-input",
+          placeholder: "要主动发给对方的话",
+          value: activeText,
+          onChange: (e: any) => setActiveText(e.target.value),
+          onKeyDown: (e: any) => { if (e.key === "Enter") sendActiveNow(); },
+        }),
+      ),
+      h(
+        "div",
+        { className: "wc-actions" },
+        h("button", { className: "wc-btn wc-btn-primary", onClick: sendActiveNow }, "发送"),
+        activeNotice ? h("span", { className: activeNotice.kind === "error" ? "wc-error" : "wc-success" }, activeNotice.text) : null,
+      ),
+      h("p", { className: "wc-hint" }, "不经过 agent 直接发到微信；需桥接处于运行状态。"),
     ),
 
     // -- 人设管理（persona tab）--

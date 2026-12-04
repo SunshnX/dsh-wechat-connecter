@@ -12,6 +12,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { isAbsolute, join, resolve } from "node:path";
+import { AsyncLocalStorage } from "node:async_hooks";
 import z from "@deepseek-ai/schemastery";
 import { resolveDshHome } from "@deepseek-ai/dsh-home-paths";
 
@@ -91,8 +92,9 @@ const Config = z
         requireAt: z.boolean().default(true),
         triggerWords: z.array(z.string()).default([]),
         topicContinuation: z.boolean().default(false),
+        batchMaxWaitMs: z.number().default(5000),
       })
-      .default({ enabled: true, requireAt: true, triggerWords: [], topicContinuation: false }),
+      .default({ enabled: true, requireAt: true, triggerWords: [], topicContinuation: false, batchMaxWaitMs: 5000 }),
     humanize: z
       .object({
         splitLongReply: z.boolean().default(true),
@@ -103,6 +105,7 @@ const Config = z
         typingDelay: z.boolean().default(true),
         typingDelayPerCharMs: z.number().default(60),
         typingDelayMaxMs: z.number().default(10000),
+        mergeWindowMs: z.number().default(1500),
       })
       .default({
         splitLongReply: true,
@@ -113,6 +116,7 @@ const Config = z
         typingDelay: true,
         typingDelayPerCharMs: 60,
         typingDelayMaxMs: 10000,
+        mergeWindowMs: 1500,
       }),
     persona: z
       .object({
@@ -142,6 +146,10 @@ function apply(ctx: any, _config: unknown) {
   const store = createConfigStore(dataDir);
   const sessionMap: SessionMapStore = createSessionMapStore(dataDir);
 
+  // 记忆作用域：AsyncLocalStorage 在 agent.followup 的异步链里传播当前 peer，
+  // 让记忆工具的读写按微信对端隔离（私聊/群各自独立记忆，global 兜底）。
+  const peerScope = new AsyncLocalStorage<string>();
+
   // 文件式长期记忆（注入 + 工具），配置变更时热重建。
   let memoryHandle: ReturnType<typeof installMemory> | null = null;
   function refreshMemory() {
@@ -150,7 +158,7 @@ function apply(ctx: any, _config: unknown) {
       memoryHandle = installMemory(ctx, () => store.config.memory, {
         info: (s) => logger.info?.(s),
         warn: (s) => logger.warn?.(s),
-      });
+      }, () => peerScope.getStore() ?? "global");
     } catch (error) {
       logger.warn(`[${name}] 记忆功能初始化失败（已隔离）: ${String(error)}`);
       memoryHandle = null;
@@ -169,6 +177,8 @@ function apply(ctx: any, _config: unknown) {
   const peerQueues = new Map<string, Promise<unknown>>();
   const inFlightPeers = new Set<string>();
   const lastReplied = new Map<string, number>();
+  // 合并缓冲：peer -> 攒下的待处理消息 + 安静窗口计时（拟人：连发多条合并再回）。
+  const pendingBatches = new Map<string, { msgs: InboundMessage[]; firstAt: number; timer?: NodeJS.Timeout }>();
   let depsInstalling = false;
   let depsResult: { ok: boolean; message: string } | null = null;
   let depsProgress: DepsProgress | null = null;
@@ -481,13 +491,18 @@ function apply(ctx: any, _config: unknown) {
 
   // -- inbound pipeline ------------------------------------------------------
   async function processMessage(peer: string, peerType: PeerType, msg: InboundMessage) {
+    // 用 AsyncLocalStorage 把当前 peer 绑定到整条异步链，让记忆工具按对端读写。
+    return peerScope.run(peer, () => processMessageInner(peer, peerType, msg));
+  }
+
+  async function processMessageInner(peer: string, peerType: PeerType, msg: InboundMessage) {
     try {
       const agent = await getOrCreateAgent(peer, peerType, msg.displayName);
 
       // 自动把会话改名为「微信 · 对端名字」（对齐 dsh-im 的渠道标题前缀）。
       applySessionTitle(agent, peer, peerType, msg.displayName);
 
-      const inboundText = buildInboundText(peerType, msg);
+      const inboundText = msg.prebuilt ?? buildInboundText(peerType, msg);
       const before = assistantCount(agent);
       agent.followup({
         id: randomUUID(),
@@ -533,6 +548,87 @@ function apply(ctx: any, _config: unknown) {
     return body;
   }
 
+  /** 把一条（可能已合并的）消息投进该 peer 的串行队列处理。 */
+  function enqueueProcess(peer: string, peerType: PeerType, msg: InboundMessage) {
+    const prev = peerQueues.get(peer) ?? Promise.resolve();
+    inFlightPeers.add(peer);
+    const next = prev
+      .then(() => processMessage(peer, peerType, msg))
+      .catch(() => undefined)
+      .then(() => {
+        if (peerQueues.get(peer) === next) inFlightPeers.delete(peer);
+      });
+    peerQueues.set(peer, next);
+  }
+
+  /** 同一发送者连发的纯文本合成一条（同会话、同 sender 才合并）。 */
+  function mergeTextRun(run: InboundMessage[], peerType: PeerType): InboundMessage {
+    if (run.length <= 1) return run[0];
+    const first = run[0];
+    const parts: string[] = [];
+    for (const m of run) {
+      if (m === first && peerType === "group") {
+        parts.push(buildInboundText(peerType, m));
+      } else {
+        parts.push(m.content ?? "");
+      }
+    }
+    return {
+      ...first,
+      messageType: "文本",
+      content: parts.filter((p) => p.trim()).join("\n"),
+      prebuilt: parts.filter((p) => p.trim()).join("\n"),
+      localId: run.map((m) => m.localId).filter(Boolean).join("|"),
+    };
+  }
+
+  /** 按发送者切段：群聊里不同人的消息不能并成一条（否则张冠李戴）。 */
+  function splitRuns(msgs: InboundMessage[]): InboundMessage[][] {
+    const runs: InboundMessage[][] = [];
+    for (const m of msgs) {
+      const key = m.senderId ?? m.senderName ?? "";
+      const last = runs[runs.length - 1];
+      if (last && (last[0].senderId ?? last[0].senderName ?? "") === key) {
+        last.push(m);
+      } else {
+        runs.push([m]);
+      }
+    }
+    return runs;
+  }
+
+  /** 取出并处理某 peer 攒下的全部消息（合并同发送者连发、逐段投递）。 */
+  function flushBatch(peer: string, peerType: PeerType) {
+    const batch = pendingBatches.get(peer);
+    if (!batch) return;
+    pendingBatches.delete(peer);
+    if (batch.timer) clearTimeout(batch.timer);
+    const runs = splitRuns(batch.msgs);
+    for (const run of runs) {
+      // 只合并纯文本；语音/图片/卡片（识别成文本后）仍按原样逐条。
+      const allText = run.every((m) => !m.messageType || m.messageType === "文本");
+      const todo = allText ? [mergeTextRun(run, peerType)] : run;
+      for (const m of todo) enqueueProcess(peer, peerType, m);
+    }
+  }
+
+  /** 安静窗口计时：私聊从末条起等 mergeWindowMs；群聊从首条起限 batchMaxWaitMs。 */
+  function scheduleBatchFlush(peer: string, peerType: PeerType) {
+    const batch = pendingBatches.get(peer);
+    if (!batch) return;
+    if (batch.timer) clearTimeout(batch.timer);
+    const settle = Math.max(0, store.config.humanize.mergeWindowMs ?? 1500);
+    if (settle <= 0) {
+      flushBatch(peer, peerType);
+      return;
+    }
+    const elapsed = Date.now() - batch.firstAt;
+    const delay = peerType === "group"
+      ? Math.max(0, Math.min(settle, (store.config.group.batchMaxWaitMs ?? 5000) - elapsed))
+      : settle;
+    batch.timer = setTimeout(() => flushBatch(peer, peerType), delay);
+  }
+
   function handleInbound(msg: InboundMessage) {
     if (!store.config.enabled) return;
     if (msg.peerType === "self" || msg.peerType === "system") return;
@@ -556,16 +652,19 @@ function apply(ctx: any, _config: unknown) {
     };
     if (!shouldReply(store.config, meta)) return;
 
-    const prev = peerQueues.get(peer) ?? Promise.resolve();
-    inFlightPeers.add(peer);
-    const next = prev
-      .then(() => processMessage(peer, peerType, msg))
-      .catch(() => undefined)
-      .then(() => {
-        // 队列尾部完成才解除 busy 标记（多条排队时只有最后一个执行到这里）。
-        if (peerQueues.get(peer) === next) inFlightPeers.delete(peer);
-      });
-    peerQueues.set(peer, next);
+    // 攒入合并缓冲；纯文本走安静窗口，非文本立即 flush（对齐 whale_girl）。
+    let batch = pendingBatches.get(peer);
+    if (!batch) {
+      batch = { msgs: [], firstAt: Date.now() };
+      pendingBatches.set(peer, batch);
+    }
+    batch.msgs.push(msg);
+    const isText = !msg.messageType || msg.messageType === "文本";
+    if (isText) {
+      scheduleBatchFlush(peer, peerType);
+    } else {
+      flushBatch(peer, peerType);
+    }
   }
 
   bridge.onMessage = handleInbound;
@@ -660,6 +759,18 @@ function apply(ctx: any, _config: unknown) {
         case "bridge.stop": {
           const result = stopBridge();
           return { ok: true, value: result };
+        }
+        case "bridge.sendActive": {
+          // 主动给对端发消息（不经过 agent），管理页/未来工具可用。
+          const peer = String(payload?.peer ?? "");
+          const text = String(payload?.text ?? "").trim();
+          if (!peer || !text) return fail("bad-request", "缺少 peer 或 text。");
+          if (bridge.status !== "running") return fail("not-running", "桥接未运行，无法发送。");
+          const ok = bridge.sendText(peer, text);
+          if (!ok) return fail("send-failed", "发送通道不可用。");
+          log("info", `主动发送 ${peer}：${truncate(text)}`);
+          sessionMap.touch(peer);
+          return { ok: true, value: { sent: true } };
         }
         case "bridge.logs": {
           const after = Number(payload?.afterSeq ?? -1);
@@ -798,12 +909,35 @@ function apply(ctx: any, _config: unknown) {
           // 清理回复节奏与队列状态。
           lastReplied.delete(peer);
           peerQueues.delete(peer);
+          // 删除该对端的文件式记忆（memory/<peer>/）。
+          try { memoryHandle?.clearScope(peer); } catch { /* ignore */ }
           log("info", `已清空 ${peer} 的会话记忆，下次消息将使用全新会话`);
           return { ok: true, value: sessionMap.list() };
         }
         case "update.check": {
           const value = await checkForUpdate(store.config.github.repo);
           return { ok: true, value };
+        }
+        case "moments.list": {
+          if (bridge.status !== "running") return fail("not-running", "桥接未运行，无法读朋友圈。");
+          const evt = await bridge.request({ type: "moments_list", limit: Number(payload?.limit ?? 20) }) as any;
+          if (!evt) return fail("timeout", "读朋友圈超时。");
+          if (evt.error) return fail("moments-error", String(evt.error));
+          return { ok: true, value: (evt.data ?? []) as any[] };
+        }
+        case "moments.interact": {
+          if (bridge.status !== "running") return fail("not-running", "桥接未运行，无法互动。");
+          const evt = await bridge.request({
+            type: "moments_interact",
+            publisher: String(payload?.publisher ?? ""),
+            keyword: String(payload?.keyword ?? ""),
+            action: String(payload?.action ?? ""),
+            content: String(payload?.content ?? ""),
+          }, 60_000) as any;
+          if (!evt) return fail("timeout", "朋友圈互动超时。");
+          const result = String(evt.interaction ?? "interaction_failed");
+          if (result !== "ok") return fail(result, result);
+          return { ok: true, value: { result } };
         }
         case "model.list": {
           const value = await listModels();

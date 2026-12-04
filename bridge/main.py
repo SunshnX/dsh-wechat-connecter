@@ -140,6 +140,31 @@ def main() -> int:
                     log("warn", "send 命令缺少 who/text")
                     continue
                 runtime.send_text(who, text, mode)
+            elif cmd_type == "moments_list":
+                try:
+                    from moments import list_moments
+                    rid = cmd.get("requestId")
+                    data = list_moments(db, limit=int(cmd.get("limit", 20)))
+                    emit("moments_result", requestId=rid, data=data)
+                except Exception as exc:  # noqa: BLE001
+                    log("warn", f"读朋友圈失败：{exc}")
+                    emit("moments_result", requestId=cmd.get("requestId"), data=[], error=str(exc)[:200])
+            elif cmd_type == "moments_interact":
+                try:
+                    from moments import interact
+                    rid = cmd.get("requestId")
+                    result = interact(
+                        db,
+                        publisher=str(cmd.get("publisher", "")),
+                        keyword=str(cmd.get("keyword", "")),
+                        action=str(cmd.get("action", "")),
+                        content=str(cmd.get("content", "")),
+                        log=log,
+                    )
+                    emit("moments_result", requestId=rid, interaction=result)
+                except Exception as exc:  # noqa: BLE001
+                    log("warn", f"朋友圈互动失败：{exc}")
+                    emit("moments_result", requestId=cmd.get("requestId"), interaction="interaction_failed")
     except KeyboardInterrupt:
         pass
     finally:
@@ -212,6 +237,20 @@ class WeChatRuntime:
                         log("info", f"语音识别（{username}）：{text}")
                 except Exception as exc:  # noqa: BLE001
                     log("warn", f"语音识别异常：{exc}")
+
+            # 链接/卡片/小程序/群邀请/引用（类型 49 appmsg XML）→ 解析成可读文本。
+            if msg_type in ("文件/链接/卡片",) and content:
+                try:
+                    from link import parse_appmsg
+                    parsed = parse_appmsg(content)
+                    if parsed:
+                        content = parsed
+                    else:
+                        # 视频号等无正文卡片：跳过，不回。
+                        log("debug", f"跳过无正文卡片（{username}）")
+                        return
+                except Exception as exc:  # noqa: BLE001
+                    log("warn", f"链接解析异常：{exc}")
 
             is_at = self._detect_at(content, username)
             # 会话标题用：备注/昵称优先，查不到再退回 wxid。

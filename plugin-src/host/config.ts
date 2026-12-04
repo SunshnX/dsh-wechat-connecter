@@ -26,6 +26,8 @@ export interface GroupChatConfig {
   triggerWords: string[];
   /** 话题延续：机器人已参与且话题未结束时继续回复。 */
   topicContinuation: boolean;
+  /** 群聊合并窗口：从首条消息算起的最大等待（毫秒），不被续句重置。 */
+  batchMaxWaitMs: number;
 }
 
 export interface HumanizeConfig {
@@ -44,6 +46,8 @@ export interface HumanizeConfig {
   typingDelayPerCharMs: number;
   /** 单条消息的打字延迟上限（毫秒）。 */
   typingDelayMaxMs: number;
+  /** 私聊安静窗口：对方连发消息时，等这段毫秒再合并成一次回复（0=关闭合并）。 */
+  mergeWindowMs: number;
 }
 
 export interface PersonaConfig {
@@ -178,6 +182,7 @@ export function defaultConfig(): WechatConnecterConfig {
       requireAt: true,
       triggerWords: [],
       topicContinuation: false,
+      batchMaxWaitMs: 5000,
     },
     humanize: {
       splitLongReply: true,
@@ -188,6 +193,7 @@ export function defaultConfig(): WechatConnecterConfig {
       typingDelay: true,
       typingDelayPerCharMs: 60,
       typingDelayMaxMs: 10000,
+      mergeWindowMs: 1500,
     },
     persona: {
       active: "小鲸",

@@ -8,7 +8,7 @@
 //
 // 人设专属（soul_read/soul_update）不在本模块——我们的人设在插件自己的 config.json。
 
-import { appendFileSync, mkdirSync, statSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, statSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createRequire } from "node:module";
 import { resolveDshHome } from "@deepseek-ai/dsh-home-paths";
@@ -39,18 +39,21 @@ export const DEFAULT_MEMORY_CONFIG: MemoryConfig = {
   order: 0.5,
 };
 
-/** 消息/工具里统一的记忆作用域：按微信对端 peer 隔离，另设 global 兜底。 */
-function scopeOf(agent: any): string {
+/** 消息/工具里统一的记忆作用域：由调用方注入的 getScope 决定（当前微信对端 peer）。 */
+function scopeOf(getScope: (() => string) | undefined): string {
   try {
-    const header = agent?.session?.header;
-    // 优先用 session 的 cwd/标题等稳定标识；这里简化为 global，避免与 dsh-im/soul-md 冲突。
-    return "global";
+    return getScope?.() || "global";
   } catch {
     return "global";
   }
 }
 
-export function installMemory(ctx: any, getConfig: () => MemoryConfig, logger: { info?: (s: string) => void; warn?: (s: string) => void } = {}) {
+export function installMemory(
+  ctx: any,
+  getConfig: () => MemoryConfig,
+  logger: { info?: (s: string) => void; warn?: (s: string) => void } = {},
+  getScope?: () => string,
+) {
   const say = (s: string) => logger.info?.(s);
   const warn = (s: string) => logger.warn?.(s);
 
@@ -84,8 +87,8 @@ export function installMemory(ctx: any, getConfig: () => MemoryConfig, logger: {
   const byteLen = (s: string) => Buffer.byteLength(s, "utf8");
   const ensureParent = (f: string) => { mkdirSync(dirname(f), { recursive: true }); };
 
-  const scopes = () => ["global"];
-  const target = (topic = "") => layout.writeTarget("global", { layered: layered(), topic });
+  const scopes = () => [scopeOf(getScope), "global"];
+  const target = (topic = "") => layout.writeTarget(scopeOf(getScope), { layered: layered(), topic });
   const readChain = (topic = "") => layout.readChain(scopes(), { layered: layered(), topic });
 
   // ---- 注入 section -------------------------------------------------------
@@ -154,7 +157,7 @@ export function installMemory(ctx: any, getConfig: () => MemoryConfig, logger: {
           exists: Boolean(exists),
           content: text ?? "",
           index: index ?? "",
-          scope: scopeOf(null),
+          scope: scopeOf(getScope),
           topic: t,
         };
       },
@@ -247,6 +250,19 @@ export function installMemory(ctx: any, getConfig: () => MemoryConfig, logger: {
     /** 供 RPC 查询记忆目录与大小。 */
     info() {
       return { dir: memoryDir(), layered: layered() };
+    },
+    /** 删除某个作用域（微信对端）的全部记忆文件。 */
+    clearScope(scope: string) {
+      try {
+        const dir = layout.scopeDir(scope);
+        rmSync(dir, { recursive: true, force: true });
+        for (const key of [...fileCache.keys()]) {
+          if (key.startsWith(dir)) fileCache.delete(key);
+        }
+        return true;
+      } catch {
+        return false;
+      }
     },
   };
 }
