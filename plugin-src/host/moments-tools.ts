@@ -41,7 +41,7 @@ export function installMomentsTools(ctx: any, deps: MomentsToolDeps) {
   // wechat_moments_read：读朋友圈时间线。
   register({
     name: "wechat_moments_read",
-    description: "读取微信朋友圈最新动态（本地缓存，无需打开界面）。返回每条动态的发布者、正文、图片数、是否自己的、是否已点赞。",
+    description: "读取微信朋友圈最新动态（本地缓存，无需打开界面）。返回每条动态的 id、发布者、正文、媒体类型（图片/视频）、是否自己的、是否已点赞。",
     parameters: {
       limit: { type: "number", description: "最多返回条数，默认 20，范围 1-50" },
     },
@@ -69,11 +69,10 @@ export function installMomentsTools(ctx: any, deps: MomentsToolDeps) {
         const meta = [
           m.own ? "自己" : "",
           m.likedByMe ? "已赞" : "未赞",
-          m.imageCount ? `${m.imageCount}图` : "",
-          m.videoCount ? `${m.videoCount}视频` : "",
+          m.mediaHint || "",
         ].filter(Boolean).join("、");
         const text = (m.text || "").replace(/\s+/g, " ").slice(0, 120);
-        return `${i + 1}. ${m.nickname}${meta ? `（${meta}）` : ""}：${text || "（图片动态）"}`;
+        return `${i + 1}. [id:${m.id}] ${m.nickname}${meta ? `（${meta}）` : ""}：${text || "（纯媒体动态，无文字正文）"}`;
       });
       return {
         count: moments.length,
@@ -85,10 +84,11 @@ export function installMomentsTools(ctx: any, deps: MomentsToolDeps) {
   // wechat_moments_like：点赞 / 取消点赞。
   register({
     name: "wechat_moments_like",
-    description: "给朋友圈某条动态点赞或取消点赞（需微信窗口在前台，会短暂抢焦点）。用发布者昵称 + 正文片段定位动态。",
+    description: "给朋友圈某条动态点赞或取消点赞（需微信窗口在前台）。优先用 read 返回的 id 定位（支持纯图片/视频动态）；也可用昵称+正文片段。",
     parameters: {
-      nickname: { type: "string", required: true, description: "发布者昵称" },
-      keyword: { type: "string", required: true, description: "动态正文里的片段（用于定位）" },
+      nickname: { type: "string", description: "发布者昵称（id 定位时可省略）" },
+      keyword: { type: "string", description: "动态正文片段（有文字的动态用；纯媒体动态省略）" },
+      momentId: { type: "string", description: "动态 id（来自 wechat_moments_read，纯图片/视频动态必填）" },
       cancel: { type: "boolean", description: "true = 取消点赞，默认 false = 点赞" },
     },
     output: {
@@ -104,6 +104,7 @@ export function installMomentsTools(ctx: any, deps: MomentsToolDeps) {
         type: "moments_interact",
         publisher: String(args?.nickname ?? ""),
         keyword: String(args?.keyword ?? ""),
+        momentId: String(args?.momentId ?? ""),
         action,
         content: "",
       }, 60_000)) as any;
@@ -113,6 +114,7 @@ export function installMomentsTools(ctx: any, deps: MomentsToolDeps) {
         const msgs: Record<string, string> = {
           target_not_found: "没找到那条动态（昵称或正文片段不匹配）",
           target_mismatch: "定位到的动态与目标不符，已放弃（避免点错）",
+          target_ambiguous: "有多个相似动态无法区分（如多条纯视频），为避免点错已放弃；请改用有文字的动态或指定更独特的特征",
           interaction_failed: "互动执行失败（可能微信没在前台）",
         };
         throw new Error(msgs[result] ?? `互动失败：${result}`);
@@ -124,10 +126,11 @@ export function installMomentsTools(ctx: any, deps: MomentsToolDeps) {
   // wechat_moments_comment：评论。
   register({
     name: "wechat_moments_comment",
-    description: "评论微信朋友圈某条动态（需微信窗口在前台）。用发布者昵称 + 正文片段定位。",
+    description: "评论微信朋友圈某条动态（需微信窗口在前台）。优先用 read 返回的 id 定位（支持纯图片/视频动态）；也可用昵称+正文片段。",
     parameters: {
-      nickname: { type: "string", required: true, description: "发布者昵称" },
-      keyword: { type: "string", required: true, description: "动态正文里的片段（用于定位）" },
+      nickname: { type: "string", description: "发布者昵称（id 定位时可省略）" },
+      keyword: { type: "string", description: "动态正文片段（有文字的动态用；纯媒体动态省略）" },
+      momentId: { type: "string", description: "动态 id（来自 wechat_moments_read，纯图片/视频动态必填）" },
       content: { type: "string", required: true, description: "评论内容" },
     },
     output: {
@@ -142,6 +145,7 @@ export function installMomentsTools(ctx: any, deps: MomentsToolDeps) {
         type: "moments_interact",
         publisher: String(args?.nickname ?? ""),
         keyword: String(args?.keyword ?? ""),
+        momentId: String(args?.momentId ?? ""),
         action: "comment",
         content: String(args?.content ?? ""),
       }, 60_000)) as any;
@@ -151,6 +155,7 @@ export function installMomentsTools(ctx: any, deps: MomentsToolDeps) {
         const msgs: Record<string, string> = {
           target_not_found: "没找到那条动态",
           target_mismatch: "定位到的动态与目标不符，已放弃",
+          target_ambiguous: "有多个相似动态无法区分，为避免点错已放弃",
           interaction_failed: "评论执行失败（可能微信没在前台）",
         };
         throw new Error(msgs[result] ?? `评论失败：${result}`);

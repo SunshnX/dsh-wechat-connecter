@@ -572,11 +572,11 @@ function apply(ctx: any, _config: unknown) {
       if (cfg.autoLike) {
         for (const m of newItems) {
           if (m.own || m.likedByMe) continue;
-          const keyword = String(m.text || "").slice(0, 20);
           const likeEvt = (await bridge.request({
             type: "moments_interact",
             publisher: String(m.nickname ?? ""),
-            keyword,
+            keyword: String(m.text || "").slice(0, 20),
+            momentId: String(m.id ?? ""),
             action: "like",
             content: "",
           }, 60_000)) as any;
@@ -588,7 +588,9 @@ function apply(ctx: any, _config: unknown) {
 
       // 自动读取：把新动态喂给模型，模型自主决定评论/点赞。
       if (cfg.autoRead) {
-        const lines = newItems.map((m) => `${m.nickname}：${String(m.text || "").slice(0, 80) || "（图片动态）"}`).join("\n");
+        const lines = newItems.map((m) =>
+          `[id:${m.id}] ${m.nickname}：${String(m.text || "").slice(0, 80) || (m.mediaHint || "（纯媒体动态）")}`
+        ).join("\n");
         const peer = sessionMap.list()[0]?.peer;
         if (!peer) return;
         const peerType: PeerType = peer.endsWith("@chatroom") ? "group" : "contact";
@@ -1156,6 +1158,7 @@ function apply(ctx: any, _config: unknown) {
             type: "moments_interact",
             publisher: String(payload?.publisher ?? ""),
             keyword: String(payload?.keyword ?? ""),
+            momentId: String(payload?.momentId ?? ""),
             action: String(payload?.action ?? ""),
             content: String(payload?.content ?? ""),
           }, 60_000) as any;

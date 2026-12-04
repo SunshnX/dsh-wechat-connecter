@@ -180,6 +180,7 @@ def main() -> int:
                         content=str(cmd.get("content", "")),
                         log=log,
                         gui=runtime._get_gui(),  # noqa: SLF001
+                        moment_id=str(cmd.get("momentId", "")),
                     )
                     emit("moments_result", requestId=rid, interaction=result)
                 except Exception as exc:  # noqa: BLE001

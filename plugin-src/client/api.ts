@@ -184,8 +184,8 @@ export class Api {
   listMoments(limit = 20): Promise<any[]> {
     return this.call("moments.list", { limit });
   }
-  interactMoment(publisher: string, keyword: string, action: string, content = ""): Promise<{ result: string }> {
-    return this.call("moments.interact", { publisher, keyword, action, content });
+  interactMoment(publisher: string, keyword: string, action: string, content = "", momentId = ""): Promise<{ result: string }> {
+    return this.call("moments.interact", { publisher, keyword, action, content, momentId });
   }
   listAccounts(): Promise<{ accounts: string[]; current: string }> {
     return this.call("accounts.list");
