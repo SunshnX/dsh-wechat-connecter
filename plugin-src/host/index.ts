@@ -93,6 +93,14 @@ const Config = z
         targets: z.array(z.string()).default([]),
       })
       .default({ enabled: false, windows: ["09:00-23:00"], everyMinutes: 90, jitterMinutes: 25, maxPerDay: 6, quietAfterMinutes: 20, targets: [] }),
+    moments: z
+      .object({
+        enabled: z.boolean().default(true),
+        autoRead: z.boolean().default(false),
+        autoLike: z.boolean().default(false),
+        readIntervalMin: z.number().default(30),
+      })
+      .default({ enabled: true, autoRead: false, autoLike: false, readIntervalMin: 30 }),
     private: z
       .object({
         enabled: z.boolean().default(true),
@@ -208,6 +216,7 @@ function apply(ctx: any, _config: unknown) {
   const momentsDispose = installMomentsTools(ctx, {
     bridge: { get status() { return bridge.status; }, request: (cmd, t) => bridge.request(cmd, t) },
     log: (level, text) => log(level, text),
+    getEnabled: () => store.config.moments?.enabled !== false,
   });
 
   // -- agent creation / resume ---------------------------------------------
@@ -502,6 +511,96 @@ function apply(ctx: any, _config: unknown) {
   const careTimer = setInterval(() => { void careTick(); }, careTickMs);
   // 启动后稍等再做第一次判定（等 agent/会话就绪）。
   setTimeout(() => { void careTick(); }, 60_000);
+
+  // -- 朋友圈自动循环 --------------------------------------------------------
+  // 总开关开启时，按 readIntervalMin 定时读朋友圈；autoLike 自动点赞新动态，
+  // autoRead 把新动态喂给模型自主决定点赞/评论。
+  const momentsSeenIds = new Set<string>();
+  let momentsBaseline = false; // 首次运行只建基线，不触发
+  let momentsTimer: NodeJS.Timeout | null = null;
+
+  function momentsIntervalMs(): number {
+    const min = Math.max(5, store.config.moments?.readIntervalMin ?? 30);
+    return min * 60 * 1000;
+  }
+
+  function scheduleMoments() {
+    if (momentsTimer) clearInterval(momentsTimer);
+    momentsTimer = null;
+    if (!store.config.moments?.enabled) return;
+    if (!store.config.moments.autoRead && !store.config.moments.autoLike) return;
+    const ms = momentsIntervalMs();
+    momentsTimer = setInterval(() => { void momentsTick(); }, ms);
+    // 启动后稍等再做第一次。
+    setTimeout(() => { void momentsTick(); }, 60_000);
+  }
+
+  async function momentsTick() {
+    try {
+      const cfg = store.config.moments;
+      if (!cfg?.enabled) return;
+      if (!cfg.autoRead && !cfg.autoLike) return;
+      if (bridge.status !== "running") return;
+
+      const evt = (await bridge.request({ type: "moments_list", limit: 30 })) as any;
+      if (!evt || evt.error || !Array.isArray(evt.data)) return;
+      const items = evt.data as any[];
+
+      // 找出本次新出现的动态（对比上次 id 集合）。
+      const fresh = items.filter((m) => {
+        const id = String(m.id ?? "");
+        if (!id || momentsSeenIds.has(id)) return false;
+        return true;
+      });
+      const newItems = momentsBaseline ? fresh : [];
+      for (const m of fresh) momentsSeenIds.add(String(m.id ?? ""));
+      momentsBaseline = true;
+
+      if (!newItems.length) return;
+
+      // 自动点赞：非自己的新动态直接点赞（不经模型）。
+      if (cfg.autoLike) {
+        for (const m of newItems) {
+          if (m.own || m.likedByMe) continue;
+          const keyword = String(m.text || "").slice(0, 20);
+          const likeEvt = (await bridge.request({
+            type: "moments_interact",
+            publisher: String(m.nickname ?? ""),
+            keyword,
+            action: "like",
+            content: "",
+          }, 60_000)) as any;
+          if (likeEvt && String(likeEvt.interaction) === "ok") {
+            logger.info(`[${name}] 自动点赞朋友圈：${m.nickname}`);
+          }
+        }
+      }
+
+      // 自动读取：把新动态喂给模型，模型自主决定评论/点赞。
+      if (cfg.autoRead) {
+        const lines = newItems.map((m) => `${m.nickname}：${String(m.text || "").slice(0, 80) || "（图片动态）"}`).join("\n");
+        const peer = sessionMap.list()[0]?.peer;
+        if (!peer) return;
+        const peerType: PeerType = peer.endsWith("@chatroom") ? "group" : "contact";
+        const displayName = sessionMap.list().find((s) => s.peer === peer)?.binding.displayName ?? "";
+        const agent = await getOrCreateAgent(peer, peerType, displayName);
+        await peerScope.run(peer, () => {
+          agent.followup({
+            id: randomUUID(),
+            role: "user",
+            content: [{ type: "text", text: `[朋友圈动态] 以下好友发了新动态：\n${lines}\n\n你可以用 wechat_moments_like / wechat_moments_comment 点赞或评论（发布者昵称 + 正文片段定位）。若不合适，忽略即可。` }],
+            source: { kind: "user" },
+          });
+          return withTimeout(agent.whenIdle(), 120_000);
+        }).catch(() => undefined);
+      }
+    } catch (error) {
+      logger.warn(`[${name}] 朋友圈自动循环异常: ${String(error)}`);
+    }
+  }
+
+  // 初始调度（配置热更新时由 config.set 重新调度，见下方）。
+  scheduleMoments();
 
   // -- scheduled-task delivery ----------------------------------------------
   // DSH 定时/计划任务触发时，会往目标会话投递一条 source.kind === 'schedule'
@@ -910,6 +1009,8 @@ function apply(ctx: any, _config: unknown) {
           const next = store.patch(patch);
           // 记忆配置变更 → 热重建注入/工具（text 已是函数，这里主要为 enabled/order 变更）。
           if ("memory" in patch) refreshMemory();
+          // 朋友圈配置变更 → 重新调度自动循环。
+          if ("moments" in patch) scheduleMoments();
           return { ok: true, value: next };
         }
         case "workspace.info": {
@@ -1163,6 +1264,7 @@ function apply(ctx: any, _config: unknown) {
     }
     return () => {
       clearInterval(careTimer);
+      if (momentsTimer) clearInterval(momentsTimer);
       bridge.stop();
       void rpcDispose?.();
       for (const handle of handles.values()) {

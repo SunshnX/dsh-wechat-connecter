@@ -12,6 +12,8 @@ export interface MomentsToolDeps {
     request(command: Record<string, unknown>, timeoutMs?: number): Promise<unknown>;
   };
   log: (level: "info" | "warn" | "error" | "debug", text: string) => void;
+  /** 朋友圈总开关（关闭时工具调用报错）。 */
+  getEnabled: () => boolean;
 }
 
 export function installMomentsTools(ctx: any, deps: MomentsToolDeps) {
@@ -34,6 +36,7 @@ export function installMomentsTools(ctx: any, deps: MomentsToolDeps) {
   };
   const renderText = (text: string) => [{ type: "text", text }];
   const notRunning = () => deps.bridge.status !== "running";
+  const disabled = () => !deps.getEnabled();
 
   // wechat_moments_read：读朋友圈时间线。
   register({
@@ -55,6 +58,7 @@ export function installMomentsTools(ctx: any, deps: MomentsToolDeps) {
     },
     isConcurrencySafe: () => true,
     async execute(args: any) {
+      if (disabled()) throw new Error("朋友圈功能已关闭，可在设置里开启");
       if (notRunning()) throw new Error("微信桥接未运行，无法读朋友圈");
       const limit = Math.max(1, Math.min(50, Number(args?.limit ?? 20) || 20));
       const evt = (await deps.bridge.request({ type: "moments_list", limit })) as any;
@@ -93,6 +97,7 @@ export function installMomentsTools(ctx: any, deps: MomentsToolDeps) {
     },
     isConcurrencySafe: () => false,
     async execute(args: any) {
+      if (disabled()) throw new Error("朋友圈功能已关闭，可在设置里开启");
       if (notRunning()) throw new Error("微信桥接未运行，无法互动");
       const action = args?.cancel ? "unlike" : "like";
       const evt = (await deps.bridge.request({
@@ -131,6 +136,7 @@ export function installMomentsTools(ctx: any, deps: MomentsToolDeps) {
     },
     isConcurrencySafe: () => false,
     async execute(args: any) {
+      if (disabled()) throw new Error("朋友圈功能已关闭，可在设置里开启");
       if (notRunning()) throw new Error("微信桥接未运行，无法评论");
       const evt = (await deps.bridge.request({
         type: "moments_interact",

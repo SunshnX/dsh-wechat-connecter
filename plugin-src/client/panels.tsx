@@ -182,9 +182,6 @@ export function WechatPanel(props: { api: Api }) {
   const [models, setModels] = React.useState<ModelListResult | null>(null);
   const [depsProgress, setDepsProgress] = React.useState<{ percent: number; phase: string; line: string; done: boolean } | null>(null);
   const [activeTab, setActiveTab] = React.useState<string>("bridge");
-  const [activePeer, setActivePeer] = React.useState("");
-  const [activeText, setActiveText] = React.useState("");
-  const [activeNotice, setActiveNotice] = React.useState<{ kind: "error" | "success"; text: string } | null>(null);
   const [accounts, setAccounts] = React.useState<string[]>([]);
   const logBox = React.useRef<HTMLDivElement | null>(null);
 
@@ -265,16 +262,6 @@ export function WechatPanel(props: { api: Api }) {
       .finally(() => setBusy(false));
   };
 
-  const sendActiveNow = () => {
-    const peer = activePeer.trim();
-    const text = activeText.trim();
-    if (!peer || !text) return;
-    setActiveNotice(null);
-    api.sendActive(peer, text)
-      .then(() => { setActiveNotice({ kind: "success", text: "已发送" }); setActiveText(""); })
-      .catch((e) => setActiveNotice({ kind: "error", text: String(e?.message ?? e) }));
-  };
-
   const patch = (p: Partial<Config>) => api.setConfig(p).then(setConfig);
 
   const badge =
@@ -352,7 +339,6 @@ export function WechatPanel(props: { api: Api }) {
   const tabs = [
     { key: "bridge", label: "桥接" },
     { key: "reply", label: "回复" },
-    { key: "session", label: "会话" },
     { key: "persona", label: "人设" },
     { key: "memory", label: "记忆" },
     { key: "active", label: "主动" },
@@ -470,9 +456,7 @@ export function WechatPanel(props: { api: Api }) {
       { className: "wc-card" },
       h("div", { className: "wc-card-title" }, "回复设置"),
       h(SettingRow, { title: "启动 DSH 自动启动桥接", desc: "打开 DSH 后自动拉起 Python 桥接进程", checked: config.autoStart, onChange: (v) => patch({ autoStart: v }) }),
-      h(SettingRow, { title: "启用自动回复", desc: "关闭后插件只收不发", checked: config.enabled, onChange: (v) => patch({ enabled: v }) }),
       h(SettingRow, { title: "定时任务投递", desc: "定时/计划任务在绑定会话里的回复也发到微信", checked: config.scheduledDelivery, onChange: (v) => patch({ scheduledDelivery: v }) }),
-      h(SettingRow, { title: "自动命名会话", desc: "会话标题设为「微信 · 对端名字」，像 dsh-im 那样带渠道标识", checked: config.autoRenameTitle, onChange: (v) => patch({ autoRenameTitle: v }) }),
       h(SettingRow, { title: "语音转文字", desc: "对方发的语音用云端识别成文字（复用 DSH 的 DeepSeek Key，无需下载模型）", checked: config.voiceRecognition, onChange: (v) => patch({ voiceRecognition: v }) }),
       config.voiceRecognition
         ? h(
@@ -670,27 +654,27 @@ export function WechatPanel(props: { api: Api }) {
       ),
     ),
 
-    // -- 朋友圈（moments tab，工具化说明）--
+    // -- 朋友圈（moments tab）--
     activeTab === "moments" && h(
       "div",
       { className: "wc-card" },
       h("div", { className: "wc-card-title" }, "朋友圈"),
-      h("p", { className: "wc-hint" }, "朋友圈已工具化：模型可在对话中自主决定何时读、点赞/取消点赞、评论什么，无需在设置页操作。"),
-      h("div", { className: "wc-sessions" },
-        h("div", { className: "wc-session-row" },
-          h("span", { className: "wc-session-peer" }, "wechat_moments_read"),
-          h("span", { className: "wc-session-id" }, "读取朋友圈最新动态（本地缓存，无需打开界面）"),
-        ),
-        h("div", { className: "wc-session-row" },
-          h("span", { className: "wc-session-peer" }, "wechat_moments_like"),
-          h("span", { className: "wc-session-id" }, "点赞 / 取消点赞（需微信前台，会短暂抢焦点）"),
-        ),
-        h("div", { className: "wc-session-row" },
-          h("span", { className: "wc-session-peer" }, "wechat_moments_comment"),
-          h("span", { className: "wc-session-id" }, "评论某条动态（需微信前台）"),
-        ),
+      h(SettingRow, { title: "启用朋友圈功能", desc: "总开关：关闭后朋友圈工具与自动循环都不生效", checked: config.moments?.enabled ?? true, onChange: (v) => patch({ moments: { ...config.moments, enabled: v } } as any) }),
+      h(SettingRow, { title: "自动读取", desc: "定时读朋友圈，把新动态喂给模型，由其自主决定点赞/评论", checked: config.moments?.autoRead ?? false, onChange: (v) => patch({ moments: { ...config.moments, autoRead: v } } as any) }),
+      h(SettingRow, { title: "自动点赞", desc: "读到非自己的新动态自动点赞（不经模型）", checked: config.moments?.autoLike ?? false, onChange: (v) => patch({ moments: { ...config.moments, autoLike: v } } as any) }),
+      h(
+        "div",
+        { className: "wc-field" },
+        h("span", { className: "wc-label" }, "自动读取间隔（分钟）"),
+        h("input", {
+          className: "wc-input",
+          type: "number",
+          min: 5,
+          value: config.moments?.readIntervalMin ?? 30,
+          onChange: (e: any) => patch({ moments: { ...config.moments, readIntervalMin: Math.max(5, Number(e.target.value) || 5) } } as any),
+        }),
       ),
-      h("p", { className: "wc-hint" }, "模型按需调用：例如用户说「看看我朋友圈」「给老王的动态点个赞」「评论一句」。点赞/评论会核对发布者和正文，避免点错。"),
+      h("p", { className: "wc-hint" }, "朋友圈还提供了 wechat_moments_read / like / comment 工具，模型可在对话中按需调用（如「看看朋友圈」「给老王的动态点个赞」）。"),
     ),
 
     // -- 更新（update tab）--
@@ -707,85 +691,6 @@ export function WechatPanel(props: { api: Api }) {
       updateResult
         ? h("p", { className: "wc-hint" }, `当前 ${updateResult.currentVersion} ｜ 最新 ${updateResult.latestVersion ?? "—"}${updateResult.url ? ` ｜ ${updateResult.url}` : ""}`)
         : null,
-    ),
-
-    // -- 会话绑定（session tab）--
-    activeTab === "session" && h(
-      "div",
-      { className: "wc-card" },
-      h("div", { className: "wc-card-title" }, `会话绑定（${sessions.length}）`),
-      sessions.length === 0
-        ? h("p", { className: "wc-hint" }, "还没有微信对端绑定到 DSH 会话。收到消息后会自动建立绑定。")
-        : h(
-            "div",
-            { className: "wc-sessions" },
-            sessions.map((s) =>
-              h(
-                "div",
-                { className: "wc-session-row", key: s.peer },
-                h("span", { className: "wc-session-peer" }, s.peer),
-                h("span", { className: "wc-session-id" }, s.binding.sessionId),
-                h("button", {
-                  className: "wc-btn wc-btn-danger",
-                  title: "清空后，下次该对端发消息会用全新会话，之前的聊天记忆不再保留",
-                  onClick: () => {
-                    if (window.confirm(`清空与「${s.peer}」的对话记忆？\n\n该对端下次发消息会开启全新会话，之前的上下文将不再保留。`)) {
-                      api.clearMemory(s.peer)
-                        .then((list) => { setSessions(list); void refreshStatus(); })
-                        .catch((e) => window.alert(String(e?.message ?? e)));
-                    }
-                  },
-                }, "清空记忆"),
-                h("button", { className: "wc-btn wc-btn-danger", onClick: () => api.unbindSession(s.peer).then(setSessions) }, "解绑"),
-              ),
-            ),
-          ),
-      sessions.length > 0
-        ? h("p", { className: "wc-hint" }, "「清空记忆」会让该对端下次发消息时开启全新会话，此前上下文不再保留（正在回复时无法清空）。")
-        : null,
-    ),
-
-    // -- 主动发消息（active tab）--
-    activeTab === "active" && h(
-      "div",
-      { className: "wc-card" },
-      h("div", { className: "wc-card-title" }, "主动发消息"),
-      h("p", { className: "wc-hint" }, "主动给对端发一条消息，不经过 agent（模型自主的主动关心见下方说明）。"),
-      h(
-        "div",
-        { className: "wc-row" },
-        h(
-          "div",
-          { className: "wc-field" },
-          h("span", { className: "wc-label" }, "目标对端（wxid，或已绑定列表里的名字）"),
-          h("input", {
-            className: "wc-input",
-            placeholder: "例如 wxid_xxx 或 48652140053@chatroom",
-            value: activePeer,
-            spellCheck: false,
-            onChange: (e: any) => setActivePeer(e.target.value),
-          }),
-        ),
-      ),
-      h(
-        "div",
-        { className: "wc-field" },
-        h("span", { className: "wc-label" }, "内容"),
-        h("input", {
-          className: "wc-input",
-          placeholder: "要主动发给对方的话",
-          value: activeText,
-          onChange: (e: any) => setActiveText(e.target.value),
-          onKeyDown: (e: any) => { if (e.key === "Enter") sendActiveNow(); },
-        }),
-      ),
-      h(
-        "div",
-        { className: "wc-actions" },
-        h("button", { className: "wc-btn wc-btn-primary", onClick: sendActiveNow }, "发送"),
-        activeNotice ? h("span", { className: activeNotice.kind === "error" ? "wc-error" : "wc-success" }, activeNotice.text) : null,
-      ),
-      h("p", { className: "wc-hint" }, "不经过 agent 直接发到微信；需桥接处于运行状态。"),
     ),
 
     // -- 主动关心（active tab）--
@@ -899,7 +804,43 @@ export function WechatPanel(props: { api: Api }) {
           }),
         ),
       ),
-      h("p", { className: "wc-hint" }, "记忆按微信对端隔离（每个好友/群各自一份），清空某对端的记忆在「会话」tab 里操作。" ),
+      h("p", { className: "wc-hint" }, "记忆按微信对端隔离（每个好友/群各自一份）。下方列表可管理已绑定的会话。"),
+    ),
+
+    // -- 会话绑定（memory tab）--
+    activeTab === "memory" && h(
+      "div",
+      { className: "wc-card" },
+      h("div", { className: "wc-card-title" }, `已绑定会话（${sessions.length}）`),
+      sessions.length === 0
+        ? h("p", { className: "wc-hint" }, "还没有微信对端绑定到 DSH 会话。收到消息后会自动建立绑定。")
+        : h(
+            "div",
+            { className: "wc-sessions" },
+            sessions.map((s) =>
+              h(
+                "div",
+                { className: "wc-session-row", key: s.peer },
+                h("span", { className: "wc-session-peer" }, s.peer),
+                h("span", { className: "wc-session-id" }, s.binding.sessionId),
+                h("button", {
+                  className: "wc-btn wc-btn-danger",
+                  title: "清空后，下次该对端发消息会用全新会话，之前的聊天记忆不再保留",
+                  onClick: () => {
+                    if (window.confirm(`清空与「${s.peer}」的对话记忆？\n\n该对端下次发消息会开启全新会话，之前的上下文将不再保留。`)) {
+                      api.clearMemory(s.peer)
+                        .then((list) => { setSessions(list); void refreshStatus(); })
+                        .catch((e) => window.alert(String(e?.message ?? e)));
+                    }
+                  },
+                }, "清空记忆"),
+                h("button", { className: "wc-btn wc-btn-danger", onClick: () => api.unbindSession(s.peer).then(setSessions) }, "解绑"),
+              ),
+            ),
+          ),
+      sessions.length > 0
+        ? h("p", { className: "wc-hint" }, "「清空记忆」会让该对端下次发消息时开启全新会话，此前上下文不再保留（正在回复时无法清空）。")
+        : null,
     ),
 
     // -- 人设管理（persona tab）--

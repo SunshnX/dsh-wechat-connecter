@@ -114,6 +114,18 @@ export interface CareConfig {
   targets: string[];
 }
 
+/** 朋友圈功能。 */
+export interface MomentsConfig {
+  /** 总开关：关闭后不注册朋友圈工具、不跑自动循环。 */
+  enabled: boolean;
+  /** 自动读取：定时读朋友圈，把新动态喂给模型自主决定点赞/评论。 */
+  autoRead: boolean;
+  /** 自动点赞：定时读朋友圈，对非自己的新动态自动点赞。 */
+  autoLike: boolean;
+  /** 自动读取间隔（分钟）。 */
+  readIntervalMin: number;
+}
+
 export interface WechatConnecterConfig {
   /** 桥接是否启用（决定是否响应消息）。 */
   enabled: boolean;
@@ -148,6 +160,8 @@ export interface WechatConnecterConfig {
   memory: MemoryConfig;
   /** 主动关心（care）。 */
   care: CareConfig;
+  /** 朋友圈功能。 */
+  moments: MomentsConfig;
   private: PrivateChatConfig;
   group: GroupChatConfig;
   humanize: HumanizeConfig;
@@ -195,6 +209,7 @@ export function defaultConfig(): WechatConnecterConfig {
     },
     memory: { enabled: true, inject: true, layered: true, injectMaxChars: 8000, maxBytes: 1024 * 1024, order: 0.5 },
     care: { enabled: false, windows: ["09:00-23:00"], everyMinutes: 90, jitterMinutes: 25, maxPerDay: 6, quietAfterMinutes: 20, targets: [] },
+    moments: { enabled: true, autoRead: false, autoLike: false, readIntervalMin: 30 },
     private: {
       enabled: true,
       replyStrategy: "always",
@@ -246,6 +261,7 @@ export function normalizeConfig(input: unknown): WechatConnecterConfig {
     voice: { ...base.voice, ...(isObj(u.voice) ? u.voice : {}) },
     memory: { ...base.memory, ...(isObj(u.memory) ? u.memory : {}) },
     care: { ...base.care, ...(isObj(u.care) ? u.care : {}) },
+    moments: { ...base.moments, ...(isObj(u.moments) ? u.moments : {}) },
     persona: { ...base.persona, ...(isObj(u.persona) ? u.persona : {}) },
     github: { ...base.github, ...(isObj(u.github) ? u.github : {}) },
   } as WechatConnecterConfig;

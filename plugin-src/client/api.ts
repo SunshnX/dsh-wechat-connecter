@@ -80,6 +80,12 @@ export interface Config {
     quietAfterMinutes: number;
     targets: string[];
   };
+  moments: {
+    enabled: boolean;
+    autoRead: boolean;
+    autoLike: boolean;
+    readIntervalMin: number;
+  };
   persona: {
     active: string;
     cards: Record<string, string>;
