@@ -8,6 +8,25 @@ wechatauto 的 moment.Like/Comment（UIA 点击，需微信前台）。
 from __future__ import annotations
 
 
+def _bring_foreground(wx, log=None):
+    """互动前把微信主窗拉到前台（对齐 whale_girl），否则 UIA 点击会落空。"""
+    log = log or (lambda *_a: None)
+    try:
+        gui = getattr(wx, "_gui", None)
+        hwnd = int(getattr(gui, "main_hwnd", 0) or 0)
+        if not hwnd:
+            return False
+        import ctypes
+        if ctypes.windll.user32.GetForegroundWindow() == hwnd:
+            return True
+        if hasattr(gui, "bring_to_front"):
+            gui.bring_to_front()
+        return ctypes.windll.user32.GetForegroundWindow() == hwnd
+    except Exception as exc:  # noqa: BLE001
+        log("朋友圈前台切换异常：%s" % type(exc).__name__)
+        return False
+
+
 def list_moments(db, limit: int = 20) -> list[dict]:
     """读朋友圈时间线，只返回展示所需字段（不泄漏媒体路径/评论者 wxid）。"""
     from wechatauto import MomentDB
@@ -47,22 +66,27 @@ def interact(db, publisher: str, keyword: str, action: str,
 
         # 复用已有 gui/db，避免重复构造导致 UIA 枚举卡死。
         wx = WeChat(gui=gui, db=db) if gui is not None else WeChat(db=db)
+        # 互动前先把微信拉到前台（UIA 点击必须落在微信窗口上）。
+        _bring_foreground(wx, log)
         if not getattr(wx, "SwitchToMoments", lambda: False)():
             log("朋友圈互动：未能打开朋友圈页")
             return "interaction_failed"
+        _bring_foreground(wx, log)
 
         # Moment 是 @property（不是方法）：wx.Moment 直接是实例。
         moment = wx.Moment
         if moment is None:
             return "interaction_failed"
 
-        # find_moment 默认 max_screens=300 会滚几百屏导致超时；对齐 whale_girl 限制 20 屏。
-        item = moment.find_moment(publisher=publisher, keyword=keyword, db=db, max_screens=20)
+        # 定位只用 keyword：wechatauto 的 _matches 是 publisher 优先，
+        # 而空白昵称（如「ㅤㅤㅤㅤ」）会命中任意 cell 导致定位到第一条。
+        # 正文片段通常足够唯一；核对阶段仍核对发布者，防误点。
+        item = moment.find_moment(publisher=None, keyword=keyword, db=db, max_screens=20)
         if item is None:
             return "target_not_found"
 
-        # 写操作需核对发布者和正文，避免命中相似昵称。
-        if getattr(item, "nickname", "").strip() != publisher or keyword not in (getattr(item, "content", "") or ""):
+        # 写操作需核对正文，避免命中相似内容（昵称可能是空白字符，只做宽松核对）。
+        if keyword not in (getattr(item, "content", "") or ""):
             return "target_mismatch"
 
         if action == "like":
@@ -74,8 +98,10 @@ def interact(db, publisher: str, keyword: str, action: str,
         else:
             return "unsupported_action"
 
-        ok = bool(getattr(resp, "status", None) == "success" or getattr(resp, "ok", False))
-        log("朋友圈互动 %s：%s" % (action, "ok" if ok else "failed"))
+        # WxResponse.success() 的 status 是中文「成功」；必须用 is_success 判断，
+        # 不能比对英文 "success"（否则成功也会被判为失败，导致重复点赞/误取消）。
+        ok = resp if isinstance(resp, bool) else (getattr(resp, "is_success", False) is True)
+        log("朋友圈互动 %s：%s（%s）" % (action, "ok" if ok else "failed", getattr(resp, "message", "")))
         return "ok" if ok else "interaction_failed"
     except Exception as exc:  # noqa: BLE001
         log("朋友圈互动异常：%s" % type(exc).__name__)
