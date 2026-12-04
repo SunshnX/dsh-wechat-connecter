@@ -190,6 +190,9 @@ export class Api {
   listAccounts(): Promise<{ accounts: string[]; current: string }> {
     return this.call("accounts.list");
   }
+  careTest(peer = ""): Promise<{ peer: string }> {
+    return this.call("care.test", { peer });
+  }
   getConfig(): Promise<Config> {
     return this.call("config.get");
   }

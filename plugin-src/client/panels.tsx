@@ -183,6 +183,7 @@ export function WechatPanel(props: { api: Api }) {
   const [depsProgress, setDepsProgress] = React.useState<{ percent: number; phase: string; line: string; done: boolean } | null>(null);
   const [activeTab, setActiveTab] = React.useState<string>("bridge");
   const [accounts, setAccounts] = React.useState<string[]>([]);
+  const [careTestPeer, setCareTestPeer] = React.useState("");
   const logBox = React.useRef<HTMLDivElement | null>(null);
 
   // -- workspace state --
@@ -764,6 +765,24 @@ export function WechatPanel(props: { api: Api }) {
         }),
       ),
       h("p", { className: "wc-hint" }, "每 5 分钟轮询一次：时间窗内、距上次超过间隔、未超每日上限、对方不在静默期时，才会触发一次，由模型决定发什么（回复「(跳过)」则不发）。"),
+      h(
+        "div",
+        { className: "wc-actions" },
+        h("input", {
+          className: "wc-input",
+          placeholder: "测试对端 wxid（留空=第一个绑定对端）",
+          value: careTestPeer,
+          spellCheck: false,
+          style: { maxWidth: 320 },
+          onChange: (e: any) => setCareTestPeer(e.target.value),
+        }),
+        h("button", {
+          className: "wc-btn wc-btn-primary",
+          disabled: busy,
+          onClick: () => run(() => api.careTest(careTestPeer.trim())),
+        }, "测试一次"),
+      ),
+      h("p", { className: "wc-hint" }, "测试会绕过频率/时间窗/静默判定，立即让模型决定是否发一条；不会计入每日上限。"),
     ),
 
     // -- 记忆设置（memory tab）--

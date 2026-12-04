@@ -450,6 +450,46 @@ function apply(ctx: any, _config: unknown) {
     return peers.filter((p) => whitelist.some((w) => p === w || p.includes(w) || w.includes(p)));
   }
 
+  /** 真正触发一次搭话（force=测试：绕过静默/频率，且不改记账）。 */
+  async function careFire(peer: string, force = false) {
+    try {
+      if (inFlightPeers.has(peer) && !force) return;
+      const peerType: PeerType = peer.endsWith("@chatroom") ? "group" : "contact";
+      const displayName = sessionMap.list().find((s) => s.peer === peer)?.binding.displayName ?? "";
+      const agent = await getOrCreateAgent(peer, peerType, displayName);
+
+      // 让模型自主决定是否搭话、搭什么话。
+      const before = assistantCount(agent);
+      const prompt = peerType === "group"
+        ? `[主动搭话] 现在是主动关心群聊的时机。你可以选择发一句自然的关心/问候，或决定暂不发言（直接回复「(跳过)」即可）。若决定发言，请发一条简短自然的群聊消息。`
+        : `[主动搭话] 现在是主动关心对方的好时机。你可以选择发一句自然的问候或关心（结合你们最近的聊天），或决定暂不打扰（直接回复「(跳过)」即可）。`;
+      await peerScope.run(peer, () => {
+        agent.followup({
+          id: randomUUID(),
+          role: "user",
+          content: [{ type: "text", text: prompt }],
+          source: { kind: "user" },
+        });
+        return withTimeout(agent.whenIdle(), 120_000);
+      }).catch(() => {
+        logger.warn(`[${name}] 主动搭话 ${peer} 等待超时，跳过`);
+      });
+
+      if (assistantCount(agent) <= before) return;
+      const replyText = extractLastAssistantText(agent);
+      if (!replyText || /\(跳过\)|\(暂不|\(不打扰|\(沉默/.test(replyText)) return;
+
+      await sendBubbles(peer, replyText, "", force ? "主动搭话(测试)" : "主动搭话");
+      if (!force) {
+        careLastSentTs = Date.now();
+        careSentToday += 1;
+      }
+      logger.info(`[${name}] 主动搭话${force ? "(测试)" : ""} ${peer}：${truncate(replyText)}`);
+    } catch (error) {
+      logger.warn(`[${name}] 主动搭话异常: ${String(error)}`);
+    }
+  }
+
   async function careTick() {
     try {
       if (!store.config.care?.enabled) return;
@@ -472,37 +512,7 @@ function apply(ctx: any, _config: unknown) {
       });
       if (!candidate) return;
 
-      const peer = candidate;
-      const peerType: PeerType = peer.endsWith("@chatroom") ? "group" : "contact";
-      const displayName = sessionMap.list().find((s) => s.peer === peer)?.binding.displayName ?? "";
-      const agent = await getOrCreateAgent(peer, peerType, displayName);
-
-      // 让模型自主决定是否搭话、搭什么话。
-      const before = assistantCount(agent);
-      const prompt = peerType === "group"
-        ? `[主动搭话] 现在是主动关心群聊的时机。你可以选择发一句自然的关心/问候，或决定暂不发言（直接回复「(跳过)」即可）。若决定发言，请发一条简短自然的群聊消息。`
-        : `[主动搭话] 现在是主动关心对方的好时机。你可以选择发一句自然的问候或关心（结合你们最近的聊天），或决定暂不打扰（直接回复「(跳过)」即可）。`;
-      await peerScope.run(peer, () => {
-        agent.followup({
-          id: randomUUID(),
-          role: "user",
-          content: [{ type: "text", text: prompt }],
-          source: { kind: "user" },
-        });
-        return withTimeout(agent.whenIdle(), 120_000);
-      }).catch(() => {
-        logger.warn(`[${name}] 主动搭话 ${peer} 等待超时，跳过`);
-        return;
-      });
-
-      if (assistantCount(agent) <= before) return;
-      const replyText = extractLastAssistantText(agent);
-      if (!replyText || /\(跳过\)|\(暂不|\(不打扰|\(沉默/.test(replyText)) return;
-
-      await sendBubbles(peer, replyText, "", "主动搭话");
-      careLastSentTs = Date.now();
-      careSentToday += 1;
-      logger.info(`[${name}] 主动搭话 ${peer}：${truncate(replyText)}`);
+      await careFire(candidate);
     } catch (error) {
       logger.warn(`[${name}] 主动搭话循环异常: ${String(error)}`);
     }
@@ -1117,6 +1127,14 @@ function apply(ctx: any, _config: unknown) {
         case "update.check": {
           const value = await checkForUpdate(store.config.github.repo);
           return { ok: true, value };
+        }
+        case "care.test": {
+          // 测试按钮：指定对端（或第一个绑定对端）强制触发一次搭话，绕过判定与记账。
+          const requested = String(payload?.peer ?? "").trim();
+          const peer = requested || sessionMap.list()[0]?.peer || "";
+          if (!peer) return fail("no-peer", "没有可用的对端，请先收发一条消息建立绑定。");
+          void careFire(peer, true);
+          return { ok: true, value: { peer } };
         }
         case "moments.list": {
           if (bridge.status !== "running") return fail("not-running", "桥接未运行，无法读朋友圈。");

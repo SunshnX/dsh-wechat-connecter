@@ -168,6 +168,7 @@ def main() -> int:
                 except Exception as exc:  # noqa: BLE001
                     log("warn", f"枚举账号失败：{exc}")
                     emit("moments_result", requestId=cmd.get("requestId"), accounts=[], error=str(exc)[:200])
+            elif cmd_type == "moments_interact":
                 try:
                     from moments import interact
                     rid = cmd.get("requestId")
@@ -178,6 +179,7 @@ def main() -> int:
                         action=str(cmd.get("action", "")),
                         content=str(cmd.get("content", "")),
                         log=log,
+                        gui=runtime._get_gui(),  # noqa: SLF001
                     )
                     emit("moments_result", requestId=rid, interaction=result)
                 except Exception as exc:  # noqa: BLE001

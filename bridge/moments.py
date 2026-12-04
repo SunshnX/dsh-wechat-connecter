@@ -28,12 +28,15 @@ def list_moments(db, limit: int = 20) -> list[dict]:
 
 
 def interact(db, publisher: str, keyword: str, action: str,
-             content: str = "", log=None) -> str:
-    """点赞/取消点赞/评论一条朋友圈。返回 "ok" 或固定失败码。"""
+             content: str = "", log=None, gui=None) -> str:
+    """点赞/取消点赞/评论一条朋友圈。返回 "ok" 或固定失败码。
+
+    必须复用桥接已有的 gui/db 构造 WeChat，否则 WeChat() 会重新做全桌面
+    UIA 枚举，导致互动超时（实测 60s 超时）。
+    """
     log = log or (lambda *_a: None)
     try:
         from wechatauto import WeChat  # noqa: PLC0415
-        from wechatauto.moment import MomentItem
 
         publisher = (publisher or "").strip()
         keyword = (keyword or "").strip()
@@ -42,19 +45,19 @@ def interact(db, publisher: str, keyword: str, action: str,
         if action in ("comment",) and not content.strip():
             return "interaction_failed"
 
-        wx = WeChat()
-        # 打开朋友圈页。
+        # 复用已有 gui/db，避免重复构造导致 UIA 枚举卡死。
+        wx = WeChat(gui=gui, db=db) if gui is not None else WeChat(db=db)
         if not getattr(wx, "SwitchToMoments", lambda: False)():
             log("朋友圈互动：未能打开朋友圈页")
             return "interaction_failed"
 
-        moment = wx.moment if hasattr(wx, "moment") else None
+        # Moment 是 @property（不是方法）：wx.Moment 直接是实例。
+        moment = wx.Moment
         if moment is None:
-            # 尝试直接从 wechatauto 构造 moment 驱动。
-            from wechatauto.moment import MomentDriver
-            moment = MomentDriver(wx._cur() if hasattr(wx, "_cur") else wx)
+            return "interaction_failed"
 
-        item = moment.find_moment(publisher=publisher, keyword=keyword, db=db)
+        # find_moment 默认 max_screens=300 会滚几百屏导致超时；对齐 whale_girl 限制 20 屏。
+        item = moment.find_moment(publisher=publisher, keyword=keyword, db=db, max_screens=20)
         if item is None:
             return "target_not_found"
 
@@ -63,11 +66,11 @@ def interact(db, publisher: str, keyword: str, action: str,
             return "target_mismatch"
 
         if action == "like":
-            resp = moment.Like(item, cancel=False)
+            resp = moment.Like(item, cancel=False, max_retry=6)
         elif action == "unlike":
-            resp = moment.Like(item, cancel=True)
+            resp = moment.Like(item, cancel=True, max_retry=6)
         elif action == "comment":
-            resp = moment.Comment(item, content.strip())
+            resp = moment.Comment(item, content.strip(), max_retry=6)
         else:
             return "unsupported_action"
 
