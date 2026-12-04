@@ -97,6 +97,23 @@ export interface MemoryConfig {
   order: number;
 }
 
+/** 主动关心（care）：没事时模型主动找对端说句话（对齐 whale_girl）。 */
+export interface CareConfig {
+  enabled: boolean;
+  /** 时间窗，如 "09:00-23:00"；跨零点也认。 */
+  windows: string[];
+  /** 最小间隔（分钟）。 */
+  everyMinutes: number;
+  /** 稳定抖动（分钟）。 */
+  jitterMinutes: number;
+  /** 每日主动搭话上限。 */
+  maxPerDay: number;
+  /** 对方最近活跃多久内不打扰（分钟）。 */
+  quietAfterMinutes: number;
+  /** 白名单对端（wxid 或显示名）；空 = 所有已绑定对端。 */
+  targets: string[];
+}
+
 export interface WechatConnecterConfig {
   /** 桥接是否启用（决定是否响应消息）。 */
   enabled: boolean;
@@ -110,6 +127,8 @@ export interface WechatConnecterConfig {
   pollInterval: number;
   /** 机器人自己的微信昵称（用于判断点名）。 */
   botName: string;
+  /** 固定使用的微信账号（账号目录名，如 wxid_xxx）；空 = 自动探测。双开时用于守卫。 */
+  account: string;
   /** 模型路由：空 = 跟随默认模型。 */
   model: ModelConfig;
   /**
@@ -127,6 +146,8 @@ export interface WechatConnecterConfig {
   voice: VoiceConfig;
   /** 文件式长期记忆（移植自 dsh-soul-md）。 */
   memory: MemoryConfig;
+  /** 主动关心（care）。 */
+  care: CareConfig;
   private: PrivateChatConfig;
   group: GroupChatConfig;
   humanize: HumanizeConfig;
@@ -157,6 +178,7 @@ export function defaultConfig(): WechatConnecterConfig {
     pythonPath: "",
     pollInterval: 0.5,
     botName: "",
+    account: "",
     model: { provider: "", model: "" },
     workspace: "",
     scheduledDelivery: true,
@@ -172,6 +194,7 @@ export function defaultConfig(): WechatConnecterConfig {
       maxSeconds: 120,
     },
     memory: { enabled: true, inject: true, layered: true, injectMaxChars: 8000, maxBytes: 1024 * 1024, order: 0.5 },
+    care: { enabled: false, windows: ["09:00-23:00"], everyMinutes: 90, jitterMinutes: 25, maxPerDay: 6, quietAfterMinutes: 20, targets: [] },
     private: {
       enabled: true,
       replyStrategy: "always",
@@ -222,6 +245,7 @@ export function normalizeConfig(input: unknown): WechatConnecterConfig {
     humanize: { ...base.humanize, ...(isObj(u.humanize) ? u.humanize : {}) },
     voice: { ...base.voice, ...(isObj(u.voice) ? u.voice : {}) },
     memory: { ...base.memory, ...(isObj(u.memory) ? u.memory : {}) },
+    care: { ...base.care, ...(isObj(u.care) ? u.care : {}) },
     persona: { ...base.persona, ...(isObj(u.persona) ? u.persona : {}) },
     github: { ...base.github, ...(isObj(u.github) ? u.github : {}) },
   } as WechatConnecterConfig;

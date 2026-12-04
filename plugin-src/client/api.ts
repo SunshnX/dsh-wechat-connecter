@@ -25,6 +25,7 @@ export interface Config {
   pythonPath: string;
   pollInterval: number;
   botName: string;
+  account: string;
   model: { provider: string; model: string };
   workspace: string;
   scheduledDelivery: boolean;
@@ -69,6 +70,15 @@ export interface Config {
     typingDelayPerCharMs: number;
     typingDelayMaxMs: number;
     mergeWindowMs: number;
+  };
+  care: {
+    enabled: boolean;
+    windows: string[];
+    everyMinutes: number;
+    jitterMinutes: number;
+    maxPerDay: number;
+    quietAfterMinutes: number;
+    targets: string[];
   };
   persona: {
     active: string;
@@ -170,6 +180,9 @@ export class Api {
   }
   interactMoment(publisher: string, keyword: string, action: string, content = ""): Promise<{ result: string }> {
     return this.call("moments.interact", { publisher, keyword, action, content });
+  }
+  listAccounts(): Promise<{ accounts: string[]; current: string }> {
+    return this.call("accounts.list");
   }
   getConfig(): Promise<Config> {
     return this.call("config.get");

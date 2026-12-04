@@ -185,8 +185,7 @@ export function WechatPanel(props: { api: Api }) {
   const [activePeer, setActivePeer] = React.useState("");
   const [activeText, setActiveText] = React.useState("");
   const [activeNotice, setActiveNotice] = React.useState<{ kind: "error" | "success"; text: string } | null>(null);
-  const [moments, setMoments] = React.useState<any[]>([]);
-  const [momentsNotice, setMomentsNotice] = React.useState<{ kind: "error" | "success"; text: string } | null>(null);
+  const [accounts, setAccounts] = React.useState<string[]>([]);
   const logBox = React.useRef<HTMLDivElement | null>(null);
 
   // -- workspace state --
@@ -355,6 +354,8 @@ export function WechatPanel(props: { api: Api }) {
     { key: "reply", label: "回复" },
     { key: "session", label: "会话" },
     { key: "persona", label: "人设" },
+    { key: "memory", label: "记忆" },
+    { key: "active", label: "主动" },
     { key: "workspace", label: "工作区" },
     { key: "moments", label: "朋友圈" },
     { key: "update", label: "更新" },
@@ -418,6 +419,51 @@ export function WechatPanel(props: { api: Api }) {
       installProgress,
     ),
 
+    // -- 账号设置（bridge tab）--
+    activeTab === "bridge" && h(
+      "div",
+      { className: "wc-card" },
+      h("div", { className: "wc-card-title" }, "账号设置"),
+      h(
+        "div",
+        { className: "wc-row" },
+        h(
+          "div",
+          { className: "wc-field" },
+          h("span", { className: "wc-label" }, "固定账号（双开守卫，留空 = 自动探测）"),
+          h("input", {
+            className: "wc-input",
+            placeholder: "例如 wxid_xxx，或留空自动",
+            value: config.account ?? "",
+            spellCheck: false,
+            onChange: (e: any) => patch({ account: e.target.value } as any),
+          }),
+        ),
+        h("button", {
+          className: "wc-btn",
+          onClick: () => api.listAccounts()
+            .then((r) => setAccounts(r.accounts))
+            .catch(() => setAccounts([])),
+        }, "枚举账号"),
+      ),
+      accounts.length > 0
+        ? h(
+            "div",
+            { className: "wc-actions" },
+            h("span", { className: "wc-hint" }, "本机账号："),
+            accounts.map((a) =>
+              h("button", {
+                className: "wc-btn",
+                key: a,
+                style: config.account === a ? { borderColor: "var(--dsw-alias-state-business-primary,#3964fe)" } : undefined,
+                onClick: () => patch({ account: a } as any),
+              }, a),
+            ),
+          )
+        : null,
+      h("p", { className: "wc-hint" }, "双开微信时，固定到指定账号可避免读库/发消息落到错误的账号。改完需重启桥接生效。"),
+    ),
+
     // -- 回复设置（reply tab）--
     activeTab === "reply" && h(
       "div",
@@ -478,22 +524,6 @@ export function WechatPanel(props: { api: Api }) {
               ),
             ),
             h("p", { className: "wc-hint" }, "云端识别每条语音都会调用接口；Key 只保存在本机配置，不随消息发送。改完需重启桥接生效。"),
-          )
-        : null,
-      h(SettingRow, { title: "文件式长期记忆", desc: "Agent 用 memory_read/append/rewrite 读写记忆，自动注入提示词", checked: config.memory?.enabled ?? true, onChange: (v) => patch({ memory: { ...(config.memory ?? { inject: true, layered: true, injectMaxChars: 8000, maxBytes: 1048576, order: 0.5 }), enabled: v } } as any) }),
-      config.memory?.enabled
-        ? h(
-            "div",
-            { className: "wc-field" },
-            h("span", { className: "wc-label" }, `记忆注入上限（字符，当前 ${config.memory?.injectMaxChars ?? 8000}）`),
-            h("input", {
-              className: "wc-input",
-              type: "number",
-              min: 0,
-              step: 500,
-              value: config.memory?.injectMaxChars ?? 8000,
-              onChange: (e: any) => patch({ memory: { ...config.memory, injectMaxChars: Math.max(0, Number(e.target.value) || 0) } } as any),
-            }),
           )
         : null,
       h(
@@ -640,61 +670,27 @@ export function WechatPanel(props: { api: Api }) {
       ),
     ),
 
-    // -- 朋友圈（moments tab）--
+    // -- 朋友圈（moments tab，工具化说明）--
     activeTab === "moments" && h(
       "div",
       { className: "wc-card" },
       h("div", { className: "wc-card-title" }, "朋友圈"),
-      h(
-        "div",
-        { className: "wc-actions" },
-        h("button", { className: "wc-btn", onClick: () => api.listMoments(20).then((list) => { setMoments(list); setMomentsNotice(null); }).catch((e) => setMomentsNotice({ kind: "error", text: String(e?.message ?? e) })) }, "读取朋友圈"),
-        momentsNotice ? h("span", { className: momentsNotice.kind === "error" ? "wc-error" : "wc-success" }, momentsNotice.text) : null,
+      h("p", { className: "wc-hint" }, "朋友圈已工具化：模型可在对话中自主决定何时读、点赞/取消点赞、评论什么，无需在设置页操作。"),
+      h("div", { className: "wc-sessions" },
+        h("div", { className: "wc-session-row" },
+          h("span", { className: "wc-session-peer" }, "wechat_moments_read"),
+          h("span", { className: "wc-session-id" }, "读取朋友圈最新动态（本地缓存，无需打开界面）"),
+        ),
+        h("div", { className: "wc-session-row" },
+          h("span", { className: "wc-session-peer" }, "wechat_moments_like"),
+          h("span", { className: "wc-session-id" }, "点赞 / 取消点赞（需微信前台，会短暂抢焦点）"),
+        ),
+        h("div", { className: "wc-session-row" },
+          h("span", { className: "wc-session-peer" }, "wechat_moments_comment"),
+          h("span", { className: "wc-session-id" }, "评论某条动态（需微信前台）"),
+        ),
       ),
-      moments.length === 0
-        ? h("p", { className: "wc-hint" }, "点击「读取朋友圈」加载本地缓存的时间线（无需打开微信界面）。")
-        : h(
-            "div",
-            { className: "wc-sessions" },
-            moments.map((m) =>
-              h(
-                "div",
-                { className: "wc-session-row", key: m.id },
-                h("span", { className: "wc-session-peer" }, m.nickname),
-                h("span", { className: "wc-session-id" }, (m.text || "").slice(0, 60)),
-                m.own
-                  ? h("span", { className: "wc-hint" }, "自己")
-                  : h(
-                      "span",
-                      { className: "wc-actions" },
-                      h("button", {
-                        className: "wc-btn",
-                        title: "点赞 / 取消点赞（需微信前台）",
-                        onClick: () => {
-                          const act = m.likedByMe ? "unlike" : "like";
-                          api.interactMoment(m.nickname, (m.text || "").slice(0, 20), act)
-                            .then(() => setMomentsNotice({ kind: "success", text: "已执行" }))
-                            .catch((e) => setMomentsNotice({ kind: "error", text: String(e?.message ?? e) }));
-                        },
-                      }, m.likedByMe ? "取消赞" : "点赞"),
-                      h("button", {
-                        className: "wc-btn",
-                        title: "评论（需微信前台）",
-                        onClick: () => {
-                          const content = window.prompt("评论内容：");
-                          if (!content) return;
-                          api.interactMoment(m.nickname, (m.text || "").slice(0, 20), "comment", content)
-                            .then(() => setMomentsNotice({ kind: "success", text: "已执行" }))
-                            .catch((e) => setMomentsNotice({ kind: "error", text: String(e?.message ?? e) }));
-                        },
-                      }, "评论"),
-                    ),
-              ),
-            ),
-          ),
-      moments.length > 0
-        ? h("p", { className: "wc-hint" }, "点赞/评论需要把微信窗口置于前台，会短暂抢焦点；仅对本地缓存里能定位到的动态生效。")
-        : null,
+      h("p", { className: "wc-hint" }, "模型按需调用：例如用户说「看看我朋友圈」「给老王的动态点个赞」「评论一句」。点赞/评论会核对发布者和正文，避免点错。"),
     ),
 
     // -- 更新（update tab）--
@@ -749,11 +745,12 @@ export function WechatPanel(props: { api: Api }) {
         : null,
     ),
 
-    // -- 主动发消息（session tab）--
-    activeTab === "session" && h(
+    // -- 主动发消息（active tab）--
+    activeTab === "active" && h(
       "div",
       { className: "wc-card" },
       h("div", { className: "wc-card-title" }, "主动发消息"),
+      h("p", { className: "wc-hint" }, "主动给对端发一条消息，不经过 agent（模型自主的主动关心见下方说明）。"),
       h(
         "div",
         { className: "wc-row" },
@@ -789,6 +786,120 @@ export function WechatPanel(props: { api: Api }) {
         activeNotice ? h("span", { className: activeNotice.kind === "error" ? "wc-error" : "wc-success" }, activeNotice.text) : null,
       ),
       h("p", { className: "wc-hint" }, "不经过 agent 直接发到微信；需桥接处于运行状态。"),
+    ),
+
+    // -- 主动关心（active tab）--
+    activeTab === "active" && h(
+      "div",
+      { className: "wc-card" },
+      h("div", { className: "wc-card-title" }, "主动关心（care）"),
+      h(SettingRow, { title: "启用主动关心", desc: "没事时让模型主动找对方说句话，时机由规则判定、内容由模型自主决定", checked: config.care?.enabled ?? false, onChange: (v) => patch({ care: { ...config.care, enabled: v } } as any) }),
+      h(
+        "div",
+        { className: "wc-row" },
+        h(
+          "div",
+          { className: "wc-field" },
+          h("span", { className: "wc-label" }, "时间窗（逗号分隔，如 09:00-23:00）"),
+          h("input", {
+            className: "wc-input",
+            value: (config.care?.windows ?? ["09:00-23:00"]).join(","),
+            onChange: (e: any) => patch({ care: { ...config.care, windows: e.target.value.split(/[,，]/).map((s: string) => s.trim()).filter(Boolean) } } as any),
+          }),
+        ),
+        h(
+          "div",
+          { className: "wc-field" },
+          h("span", { className: "wc-label" }, "最小间隔（分钟）"),
+          h("input", {
+            className: "wc-input",
+            type: "number",
+            min: 1,
+            value: config.care?.everyMinutes ?? 90,
+            onChange: (e: any) => patch({ care: { ...config.care, everyMinutes: Math.max(1, Number(e.target.value) || 1) } } as any),
+          }),
+        ),
+      ),
+      h(
+        "div",
+        { className: "wc-row" },
+        h(
+          "div",
+          { className: "wc-field" },
+          h("span", { className: "wc-label" }, "每日上限"),
+          h("input", {
+            className: "wc-input",
+            type: "number",
+            min: 0,
+            value: config.care?.maxPerDay ?? 6,
+            onChange: (e: any) => patch({ care: { ...config.care, maxPerDay: Math.max(0, Number(e.target.value) || 0) } } as any),
+          }),
+        ),
+        h(
+          "div",
+          { className: "wc-field" },
+          h("span", { className: "wc-label" }, "对方活跃静默（分钟）"),
+          h("input", {
+            className: "wc-input",
+            type: "number",
+            min: 0,
+            value: config.care?.quietAfterMinutes ?? 20,
+            onChange: (e: any) => patch({ care: { ...config.care, quietAfterMinutes: Math.max(0, Number(e.target.value) || 0) } } as any),
+          }),
+        ),
+      ),
+      h(
+        "div",
+        { className: "wc-field" },
+        h("span", { className: "wc-label" }, "白名单对端（wxid 或名字，逗号分隔；空 = 所有已绑定对端）"),
+        h("input", {
+          className: "wc-input",
+          value: (config.care?.targets ?? []).join(","),
+          onChange: (e: any) => patch({ care: { ...config.care, targets: e.target.value.split(/[,，]/).map((s: string) => s.trim()).filter(Boolean) } } as any),
+        }),
+      ),
+      h("p", { className: "wc-hint" }, "每 5 分钟轮询一次：时间窗内、距上次超过间隔、未超每日上限、对方不在静默期时，才会触发一次，由模型决定发什么（回复「(跳过)」则不发）。"),
+    ),
+
+    // -- 记忆设置（memory tab）--
+    activeTab === "memory" && h(
+      "div",
+      { className: "wc-card" },
+      h("div", { className: "wc-card-title" }, "记忆设置"),
+      h(SettingRow, { title: "启用文件式长期记忆", desc: "Agent 用 memory_read / memory_append / memory_rewrite 读写记忆，按微信对端隔离存储，自动注入提示词", checked: config.memory?.enabled ?? true, onChange: (v) => patch({ memory: { ...(config.memory ?? { inject: true, layered: true, injectMaxChars: 8000, maxBytes: 1048576, order: 0.5 }), enabled: v } } as any) }),
+      h(SettingRow, { title: "自动注入提示词", desc: "每次装配提示词时注入当前对端的记忆（关闭则只保留工具，不自动注入）", checked: config.memory?.inject ?? true, onChange: (v) => patch({ memory: { ...config.memory, inject: v } } as any) }),
+      h(SettingRow, { title: "分层存储", desc: "core.md 存核心 + topics/*.md 存主题，附带主题索引", checked: config.memory?.layered ?? true, onChange: (v) => patch({ memory: { ...config.memory, layered: v } } as any) }),
+      h(
+        "div",
+        { className: "wc-row" },
+        h(
+          "div",
+          { className: "wc-field" },
+          h("span", { className: "wc-label" }, `注入上限（字符，当前 ${config.memory?.injectMaxChars ?? 8000}）`),
+          h("input", {
+            className: "wc-input",
+            type: "number",
+            min: 0,
+            step: 500,
+            value: config.memory?.injectMaxChars ?? 8000,
+            onChange: (e: any) => patch({ memory: { ...config.memory, injectMaxChars: Math.max(0, Number(e.target.value) || 0) } } as any),
+          }),
+        ),
+        h(
+          "div",
+          { className: "wc-field" },
+          h("span", { className: "wc-label" }, "单文件上限（字节）"),
+          h("input", {
+            className: "wc-input",
+            type: "number",
+            min: 0,
+            step: 1024,
+            value: config.memory?.maxBytes ?? 1048576,
+            onChange: (e: any) => patch({ memory: { ...config.memory, maxBytes: Math.max(0, Number(e.target.value) || 0) } } as any),
+          }),
+        ),
+      ),
+      h("p", { className: "wc-hint" }, "记忆按微信对端隔离（每个好友/群各自一份），清空某对端的记忆在「会话」tab 里操作。" ),
     ),
 
     // -- 人设管理（persona tab）--

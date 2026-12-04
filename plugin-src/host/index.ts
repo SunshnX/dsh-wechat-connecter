@@ -25,6 +25,8 @@ import { humanizeReply, shouldReply } from "./reply";
 import { BridgeProcess, type InboundMessage, type LogLine } from "./bridge";
 import { checkDeps, installDeps, resolvePython, type DepsProgress } from "./deps";
 import { installMemory } from "./memory";
+import { installMomentsTools } from "./moments-tools";
+import { careDue } from "./care";
 
 const name = "dsh-wechat-connecter";
 const inject = ["connection", "sessionTitle", "systemPrompt", "tools", "credentials"] as string[];
@@ -41,6 +43,7 @@ const Config = z
     pythonPath: z.string().default(""),
     pollInterval: z.number().default(0.5),
     botName: z.string().default(""),
+    account: z.string().default(""),
     workspace: z.string().default(""),
     scheduledDelivery: z.boolean().default(true),
     autoRenameTitle: z.boolean().default(true),
@@ -79,6 +82,17 @@ const Config = z
         model: z.string().default(""),
       })
       .default({ provider: "", model: "" }),
+    care: z
+      .object({
+        enabled: z.boolean().default(false),
+        windows: z.array(z.string()).default(["09:00-23:00"]),
+        everyMinutes: z.number().default(90),
+        jitterMinutes: z.number().default(25),
+        maxPerDay: z.number().default(6),
+        quietAfterMinutes: z.number().default(20),
+        targets: z.array(z.string()).default([]),
+      })
+      .default({ enabled: false, windows: ["09:00-23:00"], everyMinutes: 90, jitterMinutes: 25, maxPerDay: 6, quietAfterMinutes: 20, targets: [] }),
     private: z
       .object({
         enabled: z.boolean().default(true),
@@ -182,9 +196,19 @@ function apply(ctx: any, _config: unknown) {
   let depsInstalling = false;
   let depsResult: { ok: boolean; message: string } | null = null;
   let depsProgress: DepsProgress | null = null;
+  // care 状态：上次主动搭话时间 + 今天已发次数（持久化到磁盘，重启不丢）。
+  let careLastSentTs = 0;
+  let careSentDay = "";
+  let careSentToday = 0;
 
   const log = (level: LogLine["level"], text: string) => bridge.log(level, text);
   const truncate = (text: string, max = 120) => (text.length > max ? `${text.slice(0, max)}…` : text);
+
+  // 朋友圈工具（模型自主决定读/点赞/评论）。
+  const momentsDispose = installMomentsTools(ctx, {
+    bridge: { get status() { return bridge.status; }, request: (cmd, t) => bridge.request(cmd, t) },
+    log: (level, text) => log(level, text),
+  });
 
   // -- agent creation / resume ---------------------------------------------
   // 人设注入是第一优先级：在任何其他逻辑之前执行，且完全异常隔离——
@@ -403,6 +427,81 @@ function apply(ctx: any, _config: unknown) {
     lastReplied.set(peer, Date.now());
     sessionMap.touch(peer);
   }
+
+  // -- 主动关心（care）------------------------------------------------------
+  // 定时器按规则判定「现在该不该主动搭话」，时机到了就触发目标对端的 agent，
+  // 模型自主决定发什么（甚至决定不发——回复为空就跳过）。
+  const careTickMs = 5 * 60 * 1000; // 每 5 分钟轮询一次
+
+  function careTargets(): string[] {
+    const peers = sessionMap.list().map((s) => s.peer);
+    const whitelist = (store.config.care?.targets ?? []).map((t) => t.trim()).filter(Boolean);
+    if (!whitelist.length) return peers;
+    // 白名单按「wxid 精确 或 显示名包含」匹配。
+    return peers.filter((p) => whitelist.some((w) => p === w || p.includes(w) || w.includes(p)));
+  }
+
+  async function careTick() {
+    try {
+      if (!store.config.care?.enabled) return;
+      const now = Date.now();
+      const day = new Date(now).toISOString().slice(0, 10);
+      if (careSentDay !== day) {
+        careSentDay = day;
+        careSentToday = 0;
+      }
+      const decision = careDue(store.config.care, { lastSentTs: careLastSentTs, sentToday: careSentToday, now });
+      if (!decision.due) return;
+
+      // 选一个不在静默期、当前空闲的目标。
+      const quietMs = Math.max(0, store.config.care.quietAfterMinutes ?? 20) * 60_000;
+      const targets = careTargets();
+      const candidate = targets.find((peer) => {
+        if (inFlightPeers.has(peer)) return false;
+        const last = lastReplied.get(peer) ?? 0;
+        return now - last > quietMs;
+      });
+      if (!candidate) return;
+
+      const peer = candidate;
+      const peerType: PeerType = peer.endsWith("@chatroom") ? "group" : "contact";
+      const displayName = sessionMap.list().find((s) => s.peer === peer)?.binding.displayName ?? "";
+      const agent = await getOrCreateAgent(peer, peerType, displayName);
+
+      // 让模型自主决定是否搭话、搭什么话。
+      const before = assistantCount(agent);
+      const prompt = peerType === "group"
+        ? `[主动搭话] 现在是主动关心群聊的时机。你可以选择发一句自然的关心/问候，或决定暂不发言（直接回复「(跳过)」即可）。若决定发言，请发一条简短自然的群聊消息。`
+        : `[主动搭话] 现在是主动关心对方的好时机。你可以选择发一句自然的问候或关心（结合你们最近的聊天），或决定暂不打扰（直接回复「(跳过)」即可）。`;
+      await peerScope.run(peer, () => {
+        agent.followup({
+          id: randomUUID(),
+          role: "user",
+          content: [{ type: "text", text: prompt }],
+          source: { kind: "user" },
+        });
+        return withTimeout(agent.whenIdle(), 120_000);
+      }).catch(() => {
+        logger.warn(`[${name}] 主动搭话 ${peer} 等待超时，跳过`);
+        return;
+      });
+
+      if (assistantCount(agent) <= before) return;
+      const replyText = extractLastAssistantText(agent);
+      if (!replyText || /\(跳过\)|\(暂不|\(不打扰|\(沉默/.test(replyText)) return;
+
+      await sendBubbles(peer, replyText, "", "主动搭话");
+      careLastSentTs = Date.now();
+      careSentToday += 1;
+      logger.info(`[${name}] 主动搭话 ${peer}：${truncate(replyText)}`);
+    } catch (error) {
+      logger.warn(`[${name}] 主动搭话循环异常: ${String(error)}`);
+    }
+  }
+
+  const careTimer = setInterval(() => { void careTick(); }, careTickMs);
+  // 启动后稍等再做第一次判定（等 agent/会话就绪）。
+  setTimeout(() => { void careTick(); }, 60_000);
 
   // -- scheduled-task delivery ----------------------------------------------
   // DSH 定时/计划任务触发时，会往目标会话投递一条 source.kind === 'schedule'
@@ -925,6 +1024,13 @@ function apply(ctx: any, _config: unknown) {
           if (evt.error) return fail("moments-error", String(evt.error));
           return { ok: true, value: (evt.data ?? []) as any[] };
         }
+        case "accounts.list": {
+          if (bridge.status !== "running") return fail("not-running", "桥接未运行，无法枚举账号。");
+          const evt = await bridge.request({ type: "accounts_list" }) as any;
+          if (!evt) return fail("timeout", "枚举账号超时。");
+          if (evt.error) return fail("accounts-error", String(evt.error));
+          return { ok: true, value: { accounts: (evt.accounts ?? []) as string[], current: String(evt.current ?? "") } };
+        }
         case "moments.interact": {
           if (bridge.status !== "running") return fail("not-running", "桥接未运行，无法互动。");
           const evt = await bridge.request({
@@ -1056,6 +1162,7 @@ function apply(ctx: any, _config: unknown) {
       void startBridge();
     }
     return () => {
+      clearInterval(careTimer);
       bridge.stop();
       void rpcDispose?.();
       for (const handle of handles.values()) {
@@ -1066,6 +1173,7 @@ function apply(ctx: any, _config: unknown) {
       inFlightPeers.clear();
       sessionMap.flush();
       memoryHandle?.close();
+      try { momentsDispose?.(); } catch { /* ignore */ }
     };
   }, `${name}.lifecycle()`);
 }

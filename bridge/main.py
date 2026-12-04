@@ -96,7 +96,12 @@ def main() -> int:
 
     db: WeChatDB
     try:
-        db = WeChatDB()
+        account = str(config.get("account", "") or "").strip()
+        if account:
+            db = WeChatDB(account=account)
+            log("info", f"已固定微信账号：{account}")
+        else:
+            db = WeChatDB()
     except Exception as exc:  # noqa: BLE001
         log("error", f"打开微信数据库失败（请确认微信已登录）：{exc}")
         return 2
@@ -149,7 +154,20 @@ def main() -> int:
                 except Exception as exc:  # noqa: BLE001
                     log("warn", f"读朋友圈失败：{exc}")
                     emit("moments_result", requestId=cmd.get("requestId"), data=[], error=str(exc)[:200])
-            elif cmd_type == "moments_interact":
+            elif cmd_type == "accounts_list":
+                try:
+                    from wechatauto.db import _find_account_dirs, auto_detect_db_dir
+                    db_dir = auto_detect_db_dir()
+                    accounts = []
+                    if db_dir:
+                        for p in _find_account_dirs(db_dir):
+                            import os
+                            accounts.append(os.path.basename(p))
+                    current = str(getattr(db, "account", "") or "")
+                    emit("moments_result", requestId=cmd.get("requestId"), accounts=accounts, current=current)
+                except Exception as exc:  # noqa: BLE001
+                    log("warn", f"枚举账号失败：{exc}")
+                    emit("moments_result", requestId=cmd.get("requestId"), accounts=[], error=str(exc)[:200])
                 try:
                     from moments import interact
                     rid = cmd.get("requestId")

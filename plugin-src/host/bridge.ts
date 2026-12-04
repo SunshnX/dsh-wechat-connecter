@@ -108,6 +108,7 @@ export class BridgeProcess {
       sendMode: this.config.sendMode,
       pollInterval: this.config.pollInterval,
       botName: this.config.botName,
+      account: (this.config as any).account ?? "",
       voiceRecognition: this.config.voiceRecognition,
       asr: asr ?? null,
       bridgeDir: this.bridgeDir,
