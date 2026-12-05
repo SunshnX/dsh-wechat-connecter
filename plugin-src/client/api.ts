@@ -15,6 +15,8 @@ export interface BridgeStatus {
   depsInstalling: boolean;
   depsResult: { ok: boolean; message: string } | null;
   depsProgress: { percent: number; phase: string; line: string; done: boolean } | null;
+  updating: boolean;
+  updateResult: { ok: boolean; message: string } | null;
   config: Config;
 }
 
@@ -219,6 +221,9 @@ export class Api {
   }
   checkUpdate(): Promise<UpdateCheckResult> {
     return this.call("update.check");
+  }
+  installUpdate(): Promise<{ running?: boolean; message?: string }> {
+    return this.call("update.install");
   }
   listModels(): Promise<ModelListResult> {
     return this.call("model.list");

@@ -24,6 +24,7 @@ import { activePersonaText, PERSONA_SECTION_NAME, PERSONA_SECTION_ORDER } from "
 import { humanizeReply, shouldReply } from "./reply";
 import { BridgeProcess, type InboundMessage, type LogLine } from "./bridge";
 import { checkDeps, installDeps, resolvePython, type DepsProgress } from "./deps";
+import { resolveDshCli, findReleaseAsset, downloadTgz, installTgz, currentProfile } from "./updater";
 import { installMemory } from "./memory";
 import { installMomentsTools } from "./moments-tools";
 import { careDue } from "./care";
@@ -204,6 +205,9 @@ function apply(ctx: any, _config: unknown) {
   let depsInstalling = false;
   let depsResult: { ok: boolean; message: string } | null = null;
   let depsProgress: DepsProgress | null = null;
+  // 立即更新状态。
+  let updating = false;
+  let updateResult: { ok: boolean; message: string } | null = null;
   // care 状态：上次主动搭话时间 + 今天已发次数（持久化到磁盘，重启不丢）。
   let careLastSentTs = 0;
   let careSentDay = "";
@@ -958,6 +962,8 @@ function apply(ctx: any, _config: unknown) {
               depsInstalling,
               depsResult,
               depsProgress,
+              updating,
+              updateResult,
               config: store.config,
             },
           };
@@ -1149,6 +1155,40 @@ function apply(ctx: any, _config: unknown) {
         case "update.check": {
           const value = await checkForUpdate(store.config.github.repo);
           return { ok: true, value };
+        }
+        case "update.install": {
+          if (updating) return { ok: true, value: { running: true, message: "更新进行中…" } };
+          const check = await checkForUpdate(store.config.github.repo);
+          if (!check.hasUpdate || !check.latestVersion) {
+            return fail("no-update", check.message || "已是最新版本。");
+          }
+          const cli = resolveDshCli(process.execPath);
+          if (!cli) return fail("no-cli", "未找到 DSH 命令行工具（dsh.cmd），无法自动更新。请用 README 里的方式手动安装。");
+          updating = true;
+          updateResult = null;
+          void (async () => {
+            try {
+              log("info", `[${name}] 开始更新到 ${check.latestVersion}…`);
+              const asset = await findReleaseAsset(store.config.github.repo, `v${check.latestVersion}`);
+              if (!asset) throw new Error("release 里找不到 dsh-wechat-connecter-*.tgz 安装包");
+              const tgz = await downloadTgz(asset.downloadUrl, asset.assetName);
+              log("info", `[${name}] 已下载 ${asset.assetName}，正在安装…`);
+              const result = await installTgz(cli, currentProfile(), tgz, (line) => {
+                if (line) logger.debug(`[${name}][update] ${line}`);
+              });
+              updateResult = {
+                ok: result.ok,
+                message: result.ok ? `已更新到 ${check.latestVersion}，请重启 DSH 生效。` : `安装失败：${result.message}`,
+              };
+              log("info", `[${name}] ${updateResult.message}`);
+            } catch (error) {
+              updateResult = { ok: false, message: `更新失败：${String(error)}` };
+              log("warn", `[${name}] ${updateResult.message}`);
+            } finally {
+              updating = false;
+            }
+          })();
+          return { ok: true, value: { running: true, message: `正在更新到 ${check.latestVersion}…` } };
         }
         case "care.test": {
           // 测试按钮：指定对端（或第一个绑定对端）强制触发一次搭话，绕过判定与记账。

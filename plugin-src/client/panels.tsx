@@ -178,6 +178,8 @@ export function WechatPanel(props: { api: Api }) {
   const [depsInstalling, setDepsInstalling] = React.useState(false);
   const [depsInfo, setDepsInfo] = React.useState<any>(null);
   const [updateResult, setUpdateResult] = React.useState<any>(null);
+  const [updating, setUpdating] = React.useState(false);
+  const [updateNotice, setUpdateNotice] = React.useState<{ ok: boolean; message: string } | null>(null);
   const [sessions, setSessions] = React.useState<SessionBinding[]>([]);
   const [models, setModels] = React.useState<ModelListResult | null>(null);
   const [depsProgress, setDepsProgress] = React.useState<{ percent: number; phase: string; line: string; done: boolean } | null>(null);
@@ -206,6 +208,8 @@ export function WechatPanel(props: { api: Api }) {
       setConfig(s.config);
       setDepsInstalling(s.depsInstalling);
       setDepsProgress(s.depsProgress ?? null);
+      setUpdating(Boolean(s.updating));
+      if (s.updateResult && !s.updating) setUpdateNotice(s.updateResult);
       // 安装依赖结束后宿主半会带最新 depsResult，直接用它刷新显示，
       // 不必再手动点「检查依赖」（另一台电脑装完仍显示未安装的问题）。
       if (s.depsResult && !s.depsInstalling) setDepsInfo(s.depsResult);
@@ -692,12 +696,21 @@ export function WechatPanel(props: { api: Api }) {
       h(
         "div",
         { className: "wc-actions" },
-        h("button", { className: "wc-btn", disabled: busy, onClick: () => run(() => api.checkUpdate().then((r) => setUpdateResult(r))) }, "检查更新"),
+        h("button", { className: "wc-btn", disabled: busy || updating, onClick: () => run(() => api.checkUpdate().then((r) => setUpdateResult(r))) }, "检查更新"),
+        h("button", {
+          className: "wc-btn wc-btn-primary",
+          disabled: busy || updating,
+          onClick: () => run(() => api.installUpdate()),
+        }, updating ? "更新中…" : "立即更新"),
         updateResult ? h("span", { className: updateResult.hasUpdate ? "wc-error" : "wc-success" }, updateResult.message) : null,
       ),
       updateResult
         ? h("p", { className: "wc-hint" }, `当前 ${updateResult.currentVersion} ｜ 最新 ${updateResult.latestVersion ?? "—"}${updateResult.url ? ` ｜ ${updateResult.url}` : ""}`)
         : null,
+      updateNotice
+        ? h("p", { className: updateNotice.ok ? "wc-success" : "wc-error" }, updateNotice.message)
+        : null,
+      h("p", { className: "wc-hint" }, "「立即更新」会自动下载并安装最新版安装包到当前 DSH profile；装完需彻底退出并重开 DSH 生效。"),
     ),
 
     // -- 主动关心（active tab）--
