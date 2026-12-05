@@ -168,7 +168,8 @@ export class BridgeProcess {
         case "message":
           this.onMessage?.(event as unknown as InboundMessage);
           break;
-        case "moments_result": {
+        case "moments_result":
+        case "listener_diag_result": {
           const rid = String(event.requestId ?? "");
           const resolver = this.pendingRequests.get(rid);
           if (resolver) {
@@ -239,6 +240,11 @@ export class BridgeProcess {
   /** 重置消息水位（桥接收不到消息时，重新从最新消息开始监听）。 */
   resetWatermark(): boolean {
     return this.send({ type: "reset_watermark" });
+  }
+
+  /** 诊断监听器状态（会话/回调/水位/最新消息）。 */
+  listenerDiag(): Promise<unknown> {
+    return this.request({ type: "listener_diag" });
   }
 
   stop(): void {

@@ -175,6 +175,7 @@ export function WechatPanel(props: { api: Api }) {
   const [autoScroll, setAutoScroll] = React.useState(true);
   const [busy, setBusy] = React.useState(false);
   const [notice, setNotice] = React.useState<{ kind: "error" | "success"; text: string } | null>(null);
+  const [listenerDiag, setListenerDiag] = React.useState<string>("");
   const [depsInstalling, setDepsInstalling] = React.useState(false);
   const [depsInfo, setDepsInfo] = React.useState<any>(null);
   const [updateResult, setUpdateResult] = React.useState<any>(null);
@@ -403,6 +404,13 @@ export function WechatPanel(props: { api: Api }) {
         { className: "wc-actions" },
         h("button", { className: "wc-btn wc-btn-primary", disabled: busy || status === "running" || status === "starting", onClick: () => run(() => api.start()) }, "启动桥接"),
         h("button", { className: "wc-btn", disabled: busy || status === "stopped", onClick: () => run(() => api.stop()) }, "停止桥接"),
+        status === "running"
+          ? h("button", {
+              className: "wc-btn",
+              title: "诊断收消息：查看会话数、回调注册、消息水位是否正常",
+              onClick: () => run(() => api.listenerDiag().then((r) => setListenerDiag(r.text))),
+            }, "诊断收消息")
+          : null,
         status === "running"
           ? h("button", {
               className: "wc-btn",
@@ -978,6 +986,11 @@ export function WechatPanel(props: { api: Api }) {
           h("button", { className: "wc-btn", onClick: () => { logCache.logs = []; setLogs([]); } }, "清空"),
         ),
       ),
+      listenerDiag
+        ? h("pre", {
+            style: { background: "#0d1117", color: "#c9d1d9", padding: 12, borderRadius: 10, fontSize: 12, overflow: "auto", maxHeight: 220, whiteSpace: "pre-wrap", wordBreak: "break-all" },
+          }, listenerDiag)
+        : null,
       h(
         "div",
         { className: "wc-log", ref: logBox },

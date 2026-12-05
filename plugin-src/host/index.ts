@@ -972,6 +972,23 @@ function apply(ctx: any, _config: unknown) {
           const result = await startBridge();
           return result.ok ? { ok: true, value: result } : fail("start-failed", result.message);
         }
+        case "bridge.listenerDiag": {
+          if (bridge.status !== "running") return fail("not-running", "桥接未运行，无法诊断。");
+          const r = await bridge.listenerDiag() as any;
+          if (!r) return fail("timeout", "诊断超时，桥接可能无响应。");
+          if (r.error) return fail("diag-error", r.error);
+          const lines = [
+            `微信账号：${r.wxid || "—"}（${r.account || "—"}）`,
+            `监听线程：${r.listenerAlive ? "运行中" : "未运行/已停止"}`,
+            `会话数：${r.sessions} ｜ 已注册回调：${r.callbacks}`,
+            "",
+            "会话（前10条）：",
+            ...(r.items ?? []).map((it: any) =>
+              `${it.hasCallback ? "✓" : "✗"} ${it.user}｜水位:${it.watermark}｜最新:${it.latestSeq}｜待处理:${it.lagging}`
+            ),
+          ];
+          return { ok: true, value: { text: lines.join("\n"), raw: r } };
+        }
         case "bridge.resetWatermark": {
           if (bridge.status !== "running") return fail("not-running", "桥接未运行，无法重置水位。");
           const ok = bridge.resetWatermark();

@@ -172,6 +172,36 @@ def main() -> int:
                 except Exception as exc:  # noqa: BLE001
                     log("warn", f"重置水位失败：{exc}")
                 continue
+            if cmd_type == "listener_diag":
+                # 诊断监听器为什么收不到消息：会话数/回调数/水位/各会话最新消息。
+                try:
+                    ss = db.get_sessions(limit=500)
+                    lis = getattr(runtime, "_listener", None)
+                    cbs = list(getattr(lis, "_callbacks", {}).keys()) if lis else []
+                    wm = dict(getattr(lis, "_watermark", {}) or {}) if lis else {}
+                    infos = []
+                    for s in ss[:10]:
+                        u = s["username"]
+                        msgs = db.get_messages(u, limit=1)
+                        seq = int(msgs[0].get("sort_seq") or 0) if msgs else 0
+                        info_wm = int(wm.get(u, 0))
+                        infos.append({
+                            "user": u,
+                            "hasCallback": u in cbs,
+                            "watermark": info_wm,
+                            "latestSeq": seq,
+                            "lagging": seq - info_wm,
+                        })
+                    thread = getattr(lis, "_thread", None) if lis else None
+                    emit("listener_diag_result", requestId=cmd.get("requestId"),
+                         wxid=str(getattr(db, "wxid", "") or ""),
+                         account=str(getattr(db, "account", "") or ""),
+                         sessions=len(ss), callbacks=len(cbs),
+                         listenerAlive=bool(thread and thread.is_alive()),
+                         items=infos)
+                except Exception as exc:  # noqa: BLE001
+                    emit("listener_diag_result", requestId=cmd.get("requestId"), error=str(exc))
+                continue
             if cmd_type == "send":
                 who = str(cmd.get("who", ""))
                 text = str(cmd.get("text", ""))
