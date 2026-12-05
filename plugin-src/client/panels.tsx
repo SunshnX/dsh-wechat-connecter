@@ -175,7 +175,6 @@ export function WechatPanel(props: { api: Api }) {
   const [autoScroll, setAutoScroll] = React.useState(true);
   const [busy, setBusy] = React.useState(false);
   const [notice, setNotice] = React.useState<{ kind: "error" | "success"; text: string } | null>(null);
-  const [listenerDiag, setListenerDiag] = React.useState<string>("");
   const [depsInstalling, setDepsInstalling] = React.useState(false);
   const [depsInfo, setDepsInfo] = React.useState<any>(null);
   const [updateResult, setUpdateResult] = React.useState<any>(null);
@@ -399,32 +398,11 @@ export function WechatPanel(props: { api: Api }) {
       { className: "wc-card" },
       h("div", { className: "wc-card-title" }, "桥接状态"),
       h("div", { className: "wc-row" }, badge, lastError ? h("span", { className: "wc-error" }, lastError) : null),
-      config.enabled === false
-        ? h("p", { className: "wc-error" }, "插件总开关未开启！收到的消息会被忽略。请在「设置 → 启用插件（总开关）」打开，或点右侧按钮。")
-        : null,
       h(
         "div",
         { className: "wc-actions" },
-        h("button", {
-          className: "wc-btn",
-          onClick: () => run(() => patch({ enabled: !config.enabled } as any)),
-        }, config.enabled ? "关闭插件" : "开启插件（总开关）"),
         h("button", { className: "wc-btn wc-btn-primary", disabled: busy || status === "running" || status === "starting", onClick: () => run(() => api.start()) }, "启动桥接"),
         h("button", { className: "wc-btn", disabled: busy || status === "stopped", onClick: () => run(() => api.stop()) }, "停止桥接"),
-        status === "running"
-          ? h("button", {
-              className: "wc-btn",
-              title: "诊断收消息：查看会话数、回调注册、消息水位是否正常",
-              onClick: () => run(() => api.listenerDiag().then((r) => setListenerDiag(r.text))),
-            }, "诊断收消息")
-          : null,
-        status === "running"
-          ? h("button", {
-              className: "wc-btn",
-              title: "收不到新消息时点这里：重置消息水位，重新从最新消息开始监听",
-              onClick: () => run(() => api.resetWatermark()),
-            }, "重置收消息")
-          : null,
         h("button", { className: "wc-btn", disabled: busy || depsInstalling, onClick: () => run(() => api.checkDeps().then(setDepsInfo)) }, "检查依赖"),
         h("button", { className: "wc-btn", disabled: busy || depsInstalling, onClick: () => run(() => api.installDeps()) }, depsInstalling ? "安装中…" : "安装依赖"),
         depsInfo?.importError
@@ -586,12 +564,6 @@ export function WechatPanel(props: { api: Api }) {
         h("span", { className: "wc-label" }, "机器人昵称（用于判断 @ / 点名）"),
         h("input", { className: "wc-input", value: config.botName, placeholder: "小鲸", onChange: (e: any) => patch({ botName: e.target.value }) }),
       ),
-      h(SettingRow, {
-        title: "启用插件（总开关）",
-        desc: "关闭后即使桥接在运行，收到的消息也会被忽略——收不到消息先检查这里",
-        checked: config.enabled,
-        onChange: (v) => patch({ enabled: v } as any),
-      }),
       h(SettingRow, { title: "私聊回复", checked: config.private.enabled, onChange: (v) => patch({ private: { ...config.private, enabled: v } } as any) }),
       h(SettingRow, { title: "群聊回复", checked: config.group.enabled, onChange: (v) => patch({ group: { ...config.group, enabled: v } } as any) }),
       h(SettingRow, { title: "群聊需 @ / 点名才回复", checked: config.group.requireAt, onChange: (v) => patch({ group: { ...config.group, requireAt: v } } as any) }),
@@ -999,11 +971,6 @@ export function WechatPanel(props: { api: Api }) {
           h("button", { className: "wc-btn", onClick: () => { logCache.logs = []; setLogs([]); } }, "清空"),
         ),
       ),
-      listenerDiag
-        ? h("pre", {
-            style: { background: "#0d1117", color: "#c9d1d9", padding: 12, borderRadius: 10, fontSize: 12, overflow: "auto", maxHeight: 220, whiteSpace: "pre-wrap", wordBreak: "break-all" },
-          }, listenerDiag)
-        : null,
       h(
         "div",
         { className: "wc-log", ref: logBox },
