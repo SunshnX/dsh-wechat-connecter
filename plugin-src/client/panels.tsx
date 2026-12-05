@@ -403,6 +403,13 @@ export function WechatPanel(props: { api: Api }) {
         { className: "wc-actions" },
         h("button", { className: "wc-btn wc-btn-primary", disabled: busy || status === "running" || status === "starting", onClick: () => run(() => api.start()) }, "启动桥接"),
         h("button", { className: "wc-btn", disabled: busy || status === "stopped", onClick: () => run(() => api.stop()) }, "停止桥接"),
+        status === "running"
+          ? h("button", {
+              className: "wc-btn",
+              title: "收不到新消息时点这里：重置消息水位，重新从最新消息开始监听",
+              onClick: () => run(() => api.resetWatermark()),
+            }, "重置收消息")
+          : null,
         h("button", { className: "wc-btn", disabled: busy || depsInstalling, onClick: () => run(() => api.checkDeps().then(setDepsInfo)) }, "检查依赖"),
         h("button", { className: "wc-btn", disabled: busy || depsInstalling, onClick: () => run(() => api.installDeps()) }, depsInstalling ? "安装中…" : "安装依赖"),
         depsInfo?.importError

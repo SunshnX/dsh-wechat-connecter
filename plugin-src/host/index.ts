@@ -844,14 +844,8 @@ function apply(ctx: any, _config: unknown) {
   }
 
   function handleInbound(msg: InboundMessage) {
-    if (!store.config.enabled) {
-      log("debug", `收到 ${msg.username} 的消息，但插件总开关未开启，已忽略`);
-      return;
-    }
-    if (msg.peerType === "self" || msg.peerType === "system") {
-      log("debug", `收到 ${msg.username} 的消息，类型 ${msg.peerType}，已忽略`);
-      return;
-    }
+    if (!store.config.enabled) return;
+    if (msg.peerType === "self" || msg.peerType === "system") return;
     if (!msg.username) return;
     const peerType: PeerType = msg.peerType === "group" ? "group" : "contact";
     const peer = msg.username;
@@ -870,10 +864,7 @@ function apply(ctx: any, _config: unknown) {
       botParticipatedRecently:
         (lastReplied.get(peer) ?? 0) > Date.now() - 10 * 60 * 1000,
     };
-    if (!shouldReply(store.config, meta)) {
-      log("debug", `收到 ${peer} 的消息，但未满足回复规则（私聊开关/提及规则），已忽略`);
-      return;
-    }
+    if (!shouldReply(store.config, meta)) return;
 
     // 攒入合并缓冲；纯文本走安静窗口，非文本立即 flush（对齐 whale_girl）。
     let batch = pendingBatches.get(peer);
@@ -980,24 +971,6 @@ function apply(ctx: any, _config: unknown) {
         case "bridge.start": {
           const result = await startBridge();
           return result.ok ? { ok: true, value: result } : fail("start-failed", result.message);
-        }
-        case "bridge.listenerDiag": {
-          if (bridge.status !== "running") return fail("not-running", "桥接未运行，无法诊断。");
-          const r = await bridge.listenerDiag() as any;
-          if (!r) return fail("timeout", "诊断超时，桥接可能无响应。");
-          if (r.error) return fail("diag-error", r.error);
-          const lines = [
-            `微信账号：${r.wxid || "—"}（${r.account || "—"}）`,
-            `监听线程：${r.listenerAlive ? "运行中" : "未运行/已停止"}`,
-            `会话数：${r.sessions} ｜ 已注册回调：${r.callbacks}`,
-            "",
-            "会话（前10条）：",
-            ...(r.items ?? []).map((it: any) =>
-              `${it.hasCallback ? "✓" : "✗"} ${it.user}｜水位:${it.watermark}｜最新:${it.latestSeq}｜待处理:${it.lagging}`
-              + (it.latestSeq ? `\n    末条: 发送者=${it.lastSender} 类型=${it.lastType} 内容=${it.lastContent}` : "")
-            ),
-          ];
-          return { ok: true, value: { text: lines.join("\n"), raw: r } };
         }
         case "bridge.resetWatermark": {
           if (bridge.status !== "running") return fail("not-running", "桥接未运行，无法重置水位。");

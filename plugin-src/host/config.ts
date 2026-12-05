@@ -186,7 +186,7 @@ export const DEFAULT_PERSONA_CARD = `# 角色
 
 export function defaultConfig(): WechatConnecterConfig {
   return {
-    // 默认开启：之前默认 false 又没有 UI 开关，导致「收不到消息」。
+    // 默认开启：0.3.x 曾默认 false 又无开关 UI，导致「收不到消息」。
     enabled: true,
     autoStart: false,
     sendMode: "auto",
@@ -266,8 +266,8 @@ export function normalizeConfig(input: unknown): WechatConnecterConfig {
     persona: { ...base.persona, ...(isObj(u.persona) ? u.persona : {}) },
     github: { ...base.github, ...(isObj(u.github) ? u.github : {}) },
   } as WechatConnecterConfig;
-  // 迁移：旧版本默认 enabled=false 又没有开关 UI，用户配置里留着的 false
-  // 不是用户主动关的，直接纠正为开启（总开关已从 UI 移除，始终生效）。
+  // 旧配置里残留的 enabled=false 不是用户主动关的（当时没有开关 UI），
+  // 强制纠正为开启，避免升级后收不到消息。
   merged.enabled = true;
   // Coerce enums to valid values.
   if (merged.sendMode !== "front" && merged.sendMode !== "bg" && merged.sendMode !== "auto") {
