@@ -153,11 +153,29 @@ export async function checkDeps(config: WechatConnecterConfig): Promise<DepCheck
     };
   }
 
-  // 第二步：验证能否真正 import（桥接能否用它）。失败时给出具体原因，
-  // 而不是让用户对着「未安装」干瞪眼、反复点安装却没反应。
-  const importProbe = await runProcess(python, ["-c", "import wechatauto"], { timeoutMs: 30_000 });
+  // 第二步：验证能否真正 import（桥接能否用它）。先显式注册 pywin32 的
+  // DLL 目录（.pth bootstrap 在便携 Python / 未跑 post-install 时不生效），
+  // 失败时给出具体原因，而不是让用户对着「未安装」干瞪眼。
+  const importCode = [
+    "import os,site",
+    "",
+    "for sp in site.getsitepackages()+[site.getusersitepackages()]:",
+    "    d=os.path.join(sp,'pywin32_system32')",
+    "    if os.path.isdir(d):",
+    "        try: os.add_dll_directory(d)",
+    "        except Exception: pass",
+    "",
+    "import wechatauto",
+  ].join("\n");
+  const importProbe = await runProcess(python, ["-c", importCode], { timeoutMs: 30_000 });
   const importError = importProbe.code === 0 ? "" : (importProbe.stderr.trim() || importProbe.stdout.trim() || "未知错误");
-  const errorTail = importError.split(/[\r\n]+/).filter(Boolean).slice(-1)[0]?.slice(0, 200) ?? "";
+  const rawTail = importError.split(/[\r\n]+/).filter(Boolean).slice(-1)[0]?.slice(0, 200) ?? "";
+  // 解码 GBK 乱码（Windows 错误来自子进程，可能是中文系统的本地化文本）。
+  const errorTail = rawTail.includes("\ufffd") ? rawTail.replace(/\ufffd+/g, "错误信息") : rawTail;
+  const isDll = /win32ui|DLL load failed|找不到指定的模块|指定的模块/i.test(importError);
+  const hint = isDll
+    ? "；已尝试注册 pywin32 DLL 路径仍失败，多为 pywin32 与 Python 版本不匹配，请点「安装依赖」重装"
+    : "";
   return {
     ok: importProbe.code === 0,
     python,
@@ -167,7 +185,7 @@ export async function checkDeps(config: WechatConnecterConfig): Promise<DepCheck
     importError: errorTail || undefined,
     message: importProbe.code === 0
       ? `wechatauto ${installedVersion} 已安装（Python ${version ?? ""}）`
-      : `wechatauto ${installedVersion} 已安装，但导入失败：${errorTail || "缺少依赖"}`,
+      : `wechatauto ${installedVersion} 已安装，但导入失败：${errorTail || "缺少依赖"}${hint}`,
   };
 }
 
@@ -255,6 +273,9 @@ export async function installDeps(
     child.on("close", (code) => {
       const ok = code === 0;
       onLog(`[deps] pip install ${ok ? "完成" : `失败（退出码 ${code}）`}`);
+      // 注：pywin32 新版靠 .pth bootstrap 注册 DLL，旧版才需 postinstall；
+      // 桥接 main.py 与 checkDeps 都已内置显式 add_dll_directory 兜底，
+      // 这里不再跑 postinstall（新版没有该模块，跑了只会产生无意义报错）。
       onProgress?.({ ...progress, percent: ok ? 100 : progress.percent, phase: ok ? "完成" : "失败", done: true });
       resolve({
         ok,

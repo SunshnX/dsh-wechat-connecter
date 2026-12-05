@@ -37,6 +37,26 @@ for _stream in (sys.stdin, sys.stdout, sys.stderr):
         pass
 
 
+def _bootstrap_pywin32_dlls():
+    """确保 pywin32 的 win32ui.pyd 能找到依赖 DLL（pythoncomXXX.dll 等）。
+
+    pywin32 的 .pth bootstrap 在部分环境不生效（便携版 Python / 未跑
+    post-install），导致 import win32ui 报「DLL load failed」。这里显式把
+    pywin32_system32 加进 DLL 搜索路径，必须在 import wechatauto 之前调用。
+    """
+    try:
+        import site
+        for sp in site.getsitepackages() + [site.getusersitepackages()]:
+            dll_dir = os.path.join(sp, "pywin32_system32")
+            if os.path.isdir(dll_dir):
+                os.add_dll_directory(dll_dir)
+    except Exception:
+        pass
+
+
+_bootstrap_pywin32_dlls()
+
+
 def emit(event: str, **payload) -> None:
     """Write one structured event to stdout and flush."""
     obj = {"event": event, **payload}
