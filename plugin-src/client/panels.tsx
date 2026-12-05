@@ -68,9 +68,9 @@ const CSS = `
 .wc-select{appearance:none;cursor:pointer}
 .wc-textarea{min-height:150px;resize:vertical;font-family:ui-monospace,Consolas,monospace;font-size:12px;line-height:1.7}
 
-/* 日志 */
-.wc-log{border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.1));background:#0d1117;border-radius:10px;padding:10px 12px;font-family:ui-monospace,"SF Mono",Consolas,monospace;font-size:12px;line-height:1.6;height:280px;overflow:auto;white-space:pre-wrap;word-break:break-all}
-.wc-log-line{display:block}
+/* 日志：固定深色底 + 固定浅色字，不随主题变化（浅色主题下继承浅色字会看不见） */
+.wc-log{border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.1));background:#0d1117;color:#c9d1d9;border-radius:10px;padding:10px 12px;font-family:ui-monospace,"SF Mono",Consolas,monospace;font-size:12px;line-height:1.6;height:280px;overflow:auto;white-space:pre-wrap;word-break:break-all}
+.wc-log-line{display:block;color:#c9d1d9}
 .wc-log-time{color:#6e7681;margin-right:8px}
 .wc-log .error{color:#ff7b72}
 .wc-log .warn{color:#d29922}
@@ -403,6 +403,13 @@ export function WechatPanel(props: { api: Api }) {
         { className: "wc-actions" },
         h("button", { className: "wc-btn wc-btn-primary", disabled: busy || status === "running" || status === "starting", onClick: () => run(() => api.start()) }, "启动桥接"),
         h("button", { className: "wc-btn", disabled: busy || status === "stopped", onClick: () => run(() => api.stop()) }, "停止桥接"),
+        status === "running"
+          ? h("button", {
+              className: "wc-btn",
+              title: "收不到新消息时点这里：重置消息水位，重新从最新消息开始监听",
+              onClick: () => run(() => api.resetWatermark()),
+            }, "重置收消息")
+          : null,
         h("button", { className: "wc-btn", disabled: busy || depsInstalling, onClick: () => run(() => api.checkDeps().then(setDepsInfo)) }, "检查依赖"),
         h("button", { className: "wc-btn", disabled: busy || depsInstalling, onClick: () => run(() => api.installDeps()) }, depsInstalling ? "安装中…" : "安装依赖"),
         depsInfo?.importError

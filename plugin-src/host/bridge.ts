@@ -236,6 +236,11 @@ export class BridgeProcess {
     });
   }
 
+  /** 重置消息水位（桥接收不到消息时，重新从最新消息开始监听）。 */
+  resetWatermark(): boolean {
+    return this.send({ type: "reset_watermark" });
+  }
+
   stop(): void {
     if (!this.child) return;
     const child = this.child;

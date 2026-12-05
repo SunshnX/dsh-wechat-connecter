@@ -171,6 +171,9 @@ export class Api {
   stop(): Promise<{ ok: boolean; message: string }> {
     return this.call("bridge.stop");
   }
+  resetWatermark(): Promise<{ message: string }> {
+    return this.call("bridge.resetWatermark");
+  }
   logs(afterSeq: number): Promise<LogsResult> {
     return this.call("bridge.logs", { afterSeq });
   }

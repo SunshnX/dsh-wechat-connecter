@@ -972,6 +972,11 @@ function apply(ctx: any, _config: unknown) {
           const result = await startBridge();
           return result.ok ? { ok: true, value: result } : fail("start-failed", result.message);
         }
+        case "bridge.resetWatermark": {
+          if (bridge.status !== "running") return fail("not-running", "桥接未运行，无法重置水位。");
+          const ok = bridge.resetWatermark();
+          return ok ? { ok: true, value: { message: "已重置消息水位，稍后会重新监听。" } } : fail("send-failed", "发送重置指令失败。");
+        }
         case "bridge.stop": {
           const result = stopBridge();
           return { ok: true, value: result };

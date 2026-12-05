@@ -157,6 +157,21 @@ def main() -> int:
             if cmd_type == "stop":
                 log("info", "收到停止指令，桥接退出")
                 break
+            if cmd_type == "reset_watermark":
+                # 手动重置消息水位：之后会重新推送当前所有会话的最新消息。
+                try:
+                    import os
+                    wm_path = os.path.join(str(getattr(db, "workdir", "") or ""), "listener_watermark.json")
+                    if os.path.isfile(wm_path):
+                        os.remove(wm_path)
+                        log("info", "已重置消息水位，将从最新消息开始监听")
+                        if runtime._listener is not None:  # noqa: SLF001
+                            runtime._listener._watermark = {}  # noqa: SLF001
+                    else:
+                        log("info", "消息水位文件不存在，无需重置")
+                except Exception as exc:  # noqa: BLE001
+                    log("warn", f"重置水位失败：{exc}")
+                continue
             if cmd_type == "send":
                 who = str(cmd.get("who", ""))
                 text = str(cmd.get("text", ""))
@@ -237,10 +252,47 @@ class WeChatRuntime:
         except ImportError:
             from wechatauto import Listener
 
+        # 水位自愈：如果 listener_watermark.json 里的 seq 比当前数据库最新消息
+        # 还大（常见于换了电脑/换了微信数据目录、或拷贝了旧 profile），
+        # Listener 会把所有新消息当成「已处理」而完全收不到。检测到就重置。
+        self._maybe_reset_watermark()
+
         listener = Listener(self.db, interval=interval)
         listener.add_all(self._on_message, discover=True)
         listener.start()
         self._listener = listener
+
+    def _maybe_reset_watermark(self) -> None:
+        """水位高于数据库最新 seq 时重置，避免永久收不到消息。"""
+        try:
+            import json
+            import os
+            workdir = str(getattr(self.db, "workdir", "") or "")
+            if not workdir:
+                return
+            path = os.path.join(workdir, "listener_watermark.json")
+            if not os.path.isfile(path):
+                return
+            wm = json.load(open(path, encoding="utf-8"))
+            if not isinstance(wm, dict) or not wm:
+                return
+            # 取所有水位的最大值，与数据库最新 sort_seq 比较。
+            max_wm = max((int(v) for v in wm.values() if isinstance(v, (int, float))), default=0)
+            if not max_wm:
+                return
+            db_max = 0
+            for s in self.db.get_sessions(limit=500):
+                try:
+                    msgs = self.db.get_messages(s["username"], limit=1)
+                    if msgs:
+                        db_max = max(db_max, int(msgs[0].get("sort_seq") or 0))
+                except Exception:
+                    continue
+            if db_max and max_wm > db_max:
+                log("warn", f"消息水位({max_wm})高于数据库最新({db_max})，重置水位以恢复收消息")
+                os.remove(path)
+        except Exception as exc:  # noqa: BLE001
+            log("warn", f"检查消息水位异常：{exc}")
 
     def _on_message(self, msg: dict, _listener) -> None:
         """Listener callback: `msg` dict 字段（wechatauto 1.3.0.2）：
