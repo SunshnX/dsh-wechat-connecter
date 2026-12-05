@@ -25,6 +25,8 @@ export interface MemoryConfig {
   enabled: boolean;
   inject: boolean;
   layered: boolean;
+  globalEnabled: boolean;
+  conversationEnabled: boolean;
   injectMaxChars: number;
   maxBytes: number;
   order: number;
@@ -34,6 +36,8 @@ export const DEFAULT_MEMORY_CONFIG: MemoryConfig = {
   enabled: true,
   inject: true,
   layered: true,
+  globalEnabled: true,
+  conversationEnabled: true,
   injectMaxChars: 8000,
   maxBytes: 1024 * 1024,
   order: 0.5,
@@ -87,8 +91,31 @@ export function installMemory(
   const byteLen = (s: string) => Buffer.byteLength(s, "utf8");
   const ensureParent = (f: string) => { mkdirSync(dirname(f), { recursive: true }); };
 
-  const scopes = () => [scopeOf(getScope), "global"];
-  const target = (topic = "") => layout.writeTarget(scopeOf(getScope), { layered: layered(), topic });
+  // 记忆分两类，各自可独立开关：
+  // - 对话记忆（conversation）：按微信对端隔离，scope = 当前 peer
+  // - 全局记忆（global）：跨所有对端共享，scope = "global"
+  const convOn = () => cfg().conversationEnabled !== false;
+  const globalOn = () => cfg().globalEnabled !== false;
+  // 读取链：对话记忆优先，再回退全局；未启用的那一类不进链。
+  const scopes = () => {
+    const list: string[] = [];
+    if (convOn()) list.push(scopeOf(getScope));
+    if (globalOn()) list.push("global");
+    return list;
+  };
+  // 写入目标：显式 scope 优先（工具参数），否则按启用的那一类默认。
+  const scopeFor = (scope?: string) => {
+    if (scope === "global") return globalOn() ? "global" : null;
+    if (scope === "conversation") return convOn() ? scopeOf(getScope) : null;
+    if (convOn()) return scopeOf(getScope);
+    if (globalOn()) return "global";
+    return null;
+  };
+  const target = (topic = "", scope?: string) => {
+    const s = scopeFor(scope);
+    if (!s) throw new Error("记忆功能已全部关闭（对话记忆与全局记忆都未启用）");
+    return layout.writeTarget(s, { layered: layered(), topic });
+  };
   const readChain = (topic = "") => layout.readChain(scopes(), { layered: layered(), topic });
 
   // ---- 注入 section -------------------------------------------------------
@@ -98,6 +125,7 @@ export function installMemory(
     text: (_assembly: any) => {
       const c = cfg();
       if (!c.enabled || !c.inject) return "";
+      if (!convOn() && !globalOn()) return "";
       try {
         const { text, index } = readChain();
         if (!text && !index) return "";
@@ -131,8 +159,11 @@ export function installMemory(
     // memory_read：读取 core（不带 topic）或某个主题全文。
     register({
       name: "memory_read",
-      description: "读取长期记忆。不带 topic 读取核心记忆与主题索引；带 topic 读取该主题全文。",
-      parameters: { topic: { type: "string", description: "可选主题 key（如 work、family）" } },
+      description: "读取长期记忆。不带 topic 读取核心记忆与主题索引；带 topic 读取该主题全文。scope 指定读对话记忆还是全局记忆（默认两类都读，对话优先）。",
+      parameters: {
+        topic: { type: "string", description: "可选主题 key（如 work、family）" },
+        scope: { type: "string", description: "可选：conversation（对话记忆）或 global（全局记忆）；不填则两类都读" },
+      },
       output: {
         schema: {
           type: "object",
@@ -152,12 +183,18 @@ export function installMemory(
       isConcurrencySafe: () => true,
       async execute(args: any) {
         const t = normalizeMemoryTopic(args?.topic);
-        const { exists, text, index } = readChain(t);
+        // 指定 scope 时只读该作用域，否则走默认链（对话优先，回退全局）。
+        const chain = args?.scope === "global"
+          ? (globalOn() ? ["global"] : [])
+          : args?.scope === "conversation"
+            ? (convOn() ? [scopeOf(getScope)] : [])
+            : scopes();
+        const { exists, text, index } = layout.readChain(chain, { layered: layered(), topic: t });
         return {
           exists: Boolean(exists),
           content: text ?? "",
           index: index ?? "",
-          scope: scopeOf(getScope),
+          scope: scopeFor(args?.scope) ?? "",
           topic: t,
         };
       },
@@ -166,11 +203,12 @@ export function installMemory(
     // memory_append：按日期追加一条记忆。
     register({
       name: "memory_append",
-      description: "向长期记忆追加一条带日期的记录。可指定 topic 写入主题文件。",
+      description: "向长期记忆追加一条带日期的记录。可指定 topic 写入主题文件；scope 选择写入对话记忆（仅本对话可见）还是全局记忆（所有对话共享）。",
       parameters: {
         section: { type: "string", required: true, description: "小节标题/主题概要" },
         content: { type: "string", required: true, description: "要记住的内容（Markdown）" },
         topic: { type: "string", description: "可选主题 key" },
+        scope: { type: "string", description: "可选：conversation（对话记忆，默认）或 global（全局记忆）" },
       },
       output: {
         schema: {
@@ -180,6 +218,7 @@ export function installMemory(
             ok: { type: "boolean" },
             bytes: { type: "integer" },
             topic: { type: "string" },
+            scope: { type: "string" },
           },
         },
         render: (_args: any, value: any) => renderText(value.ok ? `已写入记忆（${value.bytes} 字节）` : "写入失败"),
@@ -194,7 +233,7 @@ export function installMemory(
         const p = (n: number) => String(n).padStart(2, "0");
         const heading = `## ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}${args?.section ? ` — ${String(args.section).trim()}` : ""}`;
         const block = `\n${heading}\n\n${content}\n`;
-        const dest = target(t);
+        const dest = target(t, args?.scope);
         const current = readCached(dest.file) ?? "";
         const existing = layered() && !t ? stripTopicIndex(current).text : current;
         if (byteLen(existing + block) > cfg().maxBytes) {
@@ -204,23 +243,24 @@ export function installMemory(
         appendFileSync(dest.file, block, "utf8");
         fileCache.delete(dest.file);
         say(`记忆已追加：${dest.file}`);
-        return { ok: true, bytes: byteLen(block), topic: t };
+        return { ok: true, bytes: byteLen(block), topic: t, scope: scopeFor(args?.scope) ?? "" };
       },
     });
 
     // memory_rewrite：整文件替换（用于整理/合并）。
     register({
       name: "memory_rewrite",
-      description: "用新内容整体替换记忆文件（core 或指定 topic），用于整理合并。",
+      description: "用新内容整体替换记忆文件（core 或指定 topic），用于整理合并。scope 选择对话记忆还是全局记忆。",
       parameters: {
         content: { type: "string", required: true, description: "新的完整 Markdown 正文" },
         topic: { type: "string", description: "可选主题 key；不带则替换 core" },
+        scope: { type: "string", description: "可选：conversation（对话记忆，默认）或 global（全局记忆）" },
       },
       output: {
         schema: {
           type: "object",
           additionalProperties: false,
-          properties: { ok: { type: "boolean" }, bytes: { type: "integer" }, topic: { type: "string" } },
+          properties: { ok: { type: "boolean" }, bytes: { type: "integer" }, topic: { type: "string" }, scope: { type: "string" } },
         },
         render: (_args: any, value: any) => renderText(value.ok ? `已重写记忆（${value.bytes} 字节）` : "重写失败"),
       },
@@ -232,12 +272,12 @@ export function installMemory(
           ? stripTopicIndex(String(args?.content ?? "")).text
           : String(args?.content ?? "");
         if (byteLen(body) > cfg().maxBytes) throw new Error("内容超过 maxBytes 上限");
-        const dest = target(t);
+        const dest = target(t, args?.scope);
         ensureParent(dest.file);
         writeFileSync(dest.file, body, "utf8");
         fileCache.delete(dest.file);
         say(`记忆已重写：${dest.file}`);
-        return { ok: true, bytes: byteLen(body), topic: t };
+        return { ok: true, bytes: byteLen(body), topic: t, scope: scopeFor(args?.scope) ?? "" };
       },
     });
   }

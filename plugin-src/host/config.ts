@@ -92,6 +92,10 @@ export interface MemoryConfig {
   enabled: boolean;
   inject: boolean;
   layered: boolean;
+  /** 全局记忆：跨所有微信对端共享，所有对话都能读。 */
+  globalEnabled: boolean;
+  /** 对话记忆：按微信对端隔离，只在该对话可见。 */
+  conversationEnabled: boolean;
   injectMaxChars: number;
   maxBytes: number;
   order: number;
@@ -208,7 +212,7 @@ export function defaultConfig(): WechatConnecterConfig {
       timeoutSec: 90,
       maxSeconds: 120,
     },
-    memory: { enabled: true, inject: true, layered: true, injectMaxChars: 8000, maxBytes: 1024 * 1024, order: 0.5 },
+    memory: { enabled: true, inject: true, layered: true, globalEnabled: true, conversationEnabled: true, injectMaxChars: 8000, maxBytes: 1024 * 1024, order: 0.5 },
     care: { enabled: false, windows: ["09:00-23:00"], everyMinutes: 90, jitterMinutes: 25, maxPerDay: 6, quietAfterMinutes: 20, targets: [] },
     moments: { enabled: true, autoRead: false, autoLike: false, readIntervalMin: 30 },
     private: {

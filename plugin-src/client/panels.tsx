@@ -817,8 +817,10 @@ export function WechatPanel(props: { api: Api }) {
       "div",
       { className: "wc-card" },
       h("div", { className: "wc-card-title" }, "记忆设置"),
-      h(SettingRow, { title: "启用文件式长期记忆", desc: "Agent 用 memory_read / memory_append / memory_rewrite 读写记忆，按微信对端隔离存储，自动注入提示词", checked: config.memory?.enabled ?? true, onChange: (v) => patch({ memory: { ...(config.memory ?? { inject: true, layered: true, injectMaxChars: 8000, maxBytes: 1048576, order: 0.5 }), enabled: v } } as any) }),
-      h(SettingRow, { title: "自动注入提示词", desc: "每次装配提示词时注入当前对端的记忆（关闭则只保留工具，不自动注入）", checked: config.memory?.inject ?? true, onChange: (v) => patch({ memory: { ...config.memory, inject: v } } as any) }),
+      h(SettingRow, { title: "启用文件式长期记忆", desc: "Agent 用 memory_read / memory_append / memory_rewrite 读写记忆，自动注入提示词", checked: config.memory?.enabled ?? true, onChange: (v) => patch({ memory: { ...(config.memory ?? { inject: true, layered: true, globalEnabled: true, conversationEnabled: true, injectMaxChars: 8000, maxBytes: 1048576, order: 0.5 }), enabled: v } } as any) }),
+      h(SettingRow, { title: "对话记忆", desc: "按微信对端隔离的记忆，只在该对话里可见、可写", checked: config.memory?.conversationEnabled ?? true, onChange: (v) => patch({ memory: { ...config.memory, conversationEnabled: v } } as any) }),
+      h(SettingRow, { title: "全局记忆", desc: "跨所有微信对端共享的记忆，所有对话都能读；Agent 可主动写入", checked: config.memory?.globalEnabled ?? true, onChange: (v) => patch({ memory: { ...config.memory, globalEnabled: v } } as any) }),
+      h(SettingRow, { title: "自动注入提示词", desc: "每次装配提示词时注入已启用记忆（对话记忆优先，再拼全局记忆）；关闭则只保留工具，不自动注入", checked: config.memory?.inject ?? true, onChange: (v) => patch({ memory: { ...config.memory, inject: v } } as any) }),
       h(SettingRow, { title: "分层存储", desc: "core.md 存核心 + topics/*.md 存主题，附带主题索引", checked: config.memory?.layered ?? true, onChange: (v) => patch({ memory: { ...config.memory, layered: v } } as any) }),
       h(
         "div",

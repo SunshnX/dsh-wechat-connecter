@@ -46,6 +46,8 @@ export interface Config {
     enabled: boolean;
     inject: boolean;
     layered: boolean;
+    globalEnabled: boolean;
+    conversationEnabled: boolean;
     injectMaxChars: number;
     maxBytes: number;
     order: number;
