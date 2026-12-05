@@ -17,6 +17,8 @@ export interface DepCheckResult {
   message: string;
   /** 包已装但 import 失败（缺依赖 / Python 版本不兼容）——诊断用。 */
   importError?: string;
+  /** pywin32 诊断详情（DLL 加载失败时附带）。 */
+  pywin32Diag?: Awaited<ReturnType<typeof diagnosePywin32>>;
 }
 
 function runProcess(command: string, args: string[], options: { timeoutMs?: number } = {}) {
@@ -25,6 +27,9 @@ function runProcess(command: string, args: string[], options: { timeoutMs?: numb
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
       shell: false,
+      // 中文 Windows 下 Python stderr 默认 GBK，会让「找不到指定的模块」
+      // 变成乱码（用户看到「Ҳ错误信息...」）。强制子进程用 UTF-8 输出。
+      env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1" },
     });
     let stdout = "";
     let stderr = "";
@@ -170,12 +175,17 @@ export async function checkDeps(config: WechatConnecterConfig): Promise<DepCheck
   const importProbe = await runProcess(python, ["-c", importCode], { timeoutMs: 30_000 });
   const importError = importProbe.code === 0 ? "" : (importProbe.stderr.trim() || importProbe.stdout.trim() || "未知错误");
   const rawTail = importError.split(/[\r\n]+/).filter(Boolean).slice(-1)[0]?.slice(0, 200) ?? "";
-  // 解码 GBK 乱码（Windows 错误来自子进程，可能是中文系统的本地化文本）。
-  const errorTail = rawTail.includes("\ufffd") ? rawTail.replace(/\ufffd+/g, "错误信息") : rawTail;
+  const errorTail = rawTail;
   const isDll = /win32ui|DLL load failed|找不到指定的模块|指定的模块/i.test(importError);
-  const hint = isDll
-    ? "；已尝试注册 pywin32 DLL 路径仍失败，多为 pywin32 与 Python 版本不匹配，请点「安装依赖」重装"
-    : "";
+  let diag: Awaited<ReturnType<typeof diagnosePywin32>> | undefined;
+  let hint = "";
+  if (isDll) {
+    diag = await diagnosePywin32(python);
+    const mismatch = diag.pywin32Version !== "MISSING" && !diag.ok;
+    hint = mismatch
+      ? `；诊断：Python ${diag.pythonVersion} / pywin32 ${diag.pywin32Version} / 关键 DLL: ${diag.system32Dlls}，版本不匹配，请点下方「修复 pywin32」`
+      : "；请点下方「修复 pywin32」";
+  }
   return {
     ok: importProbe.code === 0,
     python,
@@ -183,9 +193,51 @@ export async function checkDeps(config: WechatConnecterConfig): Promise<DepCheck
     wechatautoInstalled: true,
     wechatautoVersion: installedVersion,
     importError: errorTail || undefined,
+    pywin32Diag: diag,
     message: importProbe.code === 0
       ? `wechatauto ${installedVersion} 已安装（Python ${version ?? ""}）`
       : `wechatauto ${installedVersion} 已安装，但导入失败：${errorTail || "缺少依赖"}${hint}`,
+  };
+}
+
+/** 诊断 pywin32 安装状态：版本是否匹配、关键 DLL 是否齐全。 */
+export async function diagnosePywin32(python: string): Promise<{
+  pythonVersion: string;
+  pywin32Version: string;
+  system32Dlls: string;
+  win32ui: string;
+  ok: boolean;
+}> {
+  const code = [
+    "import sys,os,site,importlib.metadata as md",
+    "print('PYVER='+sys.version.split()[0])",
+    "try: print('PYWIN32='+md.version('pywin32'))",
+    "except Exception as e: print('PYWIN32=MISSING '+type(e).__name__)",
+    "dlls=[]",
+    "for sp in site.getsitepackages()+[site.getusersitepackages()]:",
+    "    d=os.path.join(sp,'pywin32_system32')",
+    "    if os.path.isdir(d): dlls=os.listdir(d)",
+    "print('DLLS='+','.join(sorted(dlls)))",
+    "ui='NONE'",
+    "for sp in site.getsitepackages()+[site.getusersitepackages()]:",
+    "    p=os.path.join(sp,'pythonwin','win32ui.pyd')",
+    "    if os.path.isfile(p): ui=p",
+    "print('WIN32UI='+ui)",
+  ].join("\n");
+  const r = await runProcess(python, ["-c", code], { timeoutMs: 30_000 });
+  const out = r.stdout + "\n" + r.stderr;
+  const get = (k: string) => out.split(/[\r\n]+/).find((l) => l.startsWith(k + "="))?.slice(k.length + 1) ?? "";
+  const dlls = get("DLLS");
+  const pyver = get("PYVER");
+  // pywin32 的 DLL 名带 Python 小版本号，如 pythoncom312.dll / pywintypes312.dll。
+  const majorMinor = pyver.split(".").slice(0, 2).join("");
+  const needDll = dlls.includes(`pythoncom${majorMinor}.dll`) && dlls.includes(`pywintypes${majorMinor}.dll`);
+  return {
+    pythonVersion: pyver,
+    pywin32Version: get("PYWIN32"),
+    system32Dlls: dlls || "(无 pywin32_system32 目录)",
+    win32ui: get("WIN32UI"),
+    ok: needDll && get("WIN32UI") !== "NONE",
   };
 }
 
@@ -230,6 +282,33 @@ function parsePipProgress(chunk: string, prev: DepsProgress): DepsProgress {
     }
   }
   return next;
+}
+
+/** 修复 pywin32：强制重装与当前 Python 匹配的版本（DLL 装载失败的兜底）。 */
+export async function repairPywin32(
+  config: WechatConnecterConfig,
+  onLog: (line: string) => void,
+): Promise<{ ok: boolean; message: string }> {
+  const resolved = await resolvePython(config);
+  if (!resolved) return { ok: false, message: "未找到可用的 Python 解释器。" };
+  const { python } = resolved;
+  onLog(`[deps] 强制重装 pywin32（${python}）…`);
+  // --force-reinstall --no-cache-dir：绕开缓存里可能不匹配版本的 wheel。
+  const r = await runProcess(
+    python,
+    ["-m", "pip", "install", "--force-reinstall", "--no-cache-dir", "pywin32"],
+    { timeoutMs: 300_000 },
+  );
+  onLog(`[deps] pip 重装 pywin32 退出码 ${r.code}`);
+  if (r.code !== 0) {
+    return { ok: false, message: `重装 pywin32 失败：${(r.stderr || r.stdout).split(/[\r\n]+/).filter(Boolean).slice(-1)[0]?.slice(0, 200) ?? "未知错误"}` };
+  }
+  // 验证 import 是否恢复。
+  const diag = await diagnosePywin32(python);
+  const verify = await runProcess(python, ["-c", "import wechatauto"], { timeoutMs: 30_000 });
+  return verify.code === 0
+    ? { ok: true, message: `pywin32 修复成功（Python ${diag.pythonVersion}），请重启 DSH。` }
+    : { ok: false, message: `重装后仍导入失败，诊断：${diag.system32Dlls}` };
 }
 
 /** Install bridge dependencies (best-effort streaming to callbacks). */

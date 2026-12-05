@@ -405,6 +405,14 @@ export function WechatPanel(props: { api: Api }) {
         h("button", { className: "wc-btn", disabled: busy || status === "stopped", onClick: () => run(() => api.stop()) }, "停止桥接"),
         h("button", { className: "wc-btn", disabled: busy || depsInstalling, onClick: () => run(() => api.checkDeps().then(setDepsInfo)) }, "检查依赖"),
         h("button", { className: "wc-btn", disabled: busy || depsInstalling, onClick: () => run(() => api.installDeps()) }, depsInstalling ? "安装中…" : "安装依赖"),
+        depsInfo?.importError
+          ? h("button", {
+              className: "wc-btn wc-btn-primary",
+              disabled: busy || depsInstalling,
+              title: "强制重装与当前 Python 匹配的 pywin32（修复 win32ui DLL 加载失败）",
+              onClick: () => run(() => api.repairPywin32()),
+            }, "修复 pywin32")
+          : null,
         notice ? h("span", { className: notice.kind === "error" ? "wc-error" : "wc-success" }, notice.text) : null,
       ),
       depsInfo

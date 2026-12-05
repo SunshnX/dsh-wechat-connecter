@@ -23,7 +23,7 @@ import { createSessionMapStore, type SessionMapStore, type PeerType } from "./se
 import { activePersonaText, PERSONA_SECTION_NAME, PERSONA_SECTION_ORDER } from "./persona";
 import { humanizeReply, shouldReply } from "./reply";
 import { BridgeProcess, type InboundMessage, type LogLine } from "./bridge";
-import { checkDeps, installDeps, resolvePython, type DepsProgress } from "./deps";
+import { checkDeps, installDeps, resolvePython, diagnosePywin32, repairPywin32, type DepsProgress } from "./deps";
 import { resolveDshCli, findReleaseAsset, downloadTgz, installTgz, currentProfile } from "./updater";
 import { installMemory } from "./memory";
 import { installMomentsTools } from "./moments-tools";
@@ -996,6 +996,23 @@ function apply(ctx: any, _config: unknown) {
         case "bridge.deps.check": {
           const result = await checkDeps(store.config);
           return { ok: true, value: result };
+        }
+        case "bridge.deps.repairPywin32": {
+          if (depsInstalling) return fail("busy", "依赖安装进行中，请稍候。");
+          depsInstalling = true;
+          depsProgress = { percent: -1, phase: "修复 pywin32", line: "", done: false };
+          void repairPywin32(store.config, (line) => logger.debug(`[${name}][deps] ${line}`))
+            .then(async (result) => {
+              depsInstalling = false;
+              depsResult = result;
+              log("info", `[${name}] pywin32 修复：${result.message}`);
+              // 修好后自动复查依赖状态（只有复查通过才覆盖，保留失败诊断）。
+              try {
+                const verify = await checkDeps(store.config);
+                if (verify.ok) depsResult = verify;
+              } catch { /* ignore */ }
+            });
+          return { ok: true, value: { running: true, message: "正在修复 pywin32…" } };
         }
         case "bridge.deps.install": {
           if (depsInstalling) return { ok: true, value: { running: true, message: "依赖安装进行中…" } };

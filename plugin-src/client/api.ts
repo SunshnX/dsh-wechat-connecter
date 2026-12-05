@@ -180,6 +180,9 @@ export class Api {
   installDeps(): Promise<{ running: boolean; message: string }> {
     return this.call("bridge.deps.install");
   }
+  repairPywin32(): Promise<{ running: boolean; message: string }> {
+    return this.call("bridge.deps.repairPywin32");
+  }
   sendActive(peer: string, text: string): Promise<{ sent: boolean }> {
     return this.call("bridge.sendActive", { peer, text });
   }
