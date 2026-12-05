@@ -341,6 +341,8 @@ class WeChatRuntime:
             # 把自己发的话当成对方消息再回复一次。
             my_wxid = str(getattr(self.db, "wxid", "") or "")
             if my_wxid and sender_username and sender_username == my_wxid:
+                # 自己发的消息：正常跳过，但打日志避免「收不到消息」的困惑。
+                log("info", f"跳过自己发的消息（{username}）：{content[:40]}；如需桥接响应自己发的消息，请用另一个账号发给大号测试")
                 return
 
             peer_type = self._classify(username)
