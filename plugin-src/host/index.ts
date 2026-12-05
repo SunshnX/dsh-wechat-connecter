@@ -65,8 +65,7 @@ const Config = z
         enabled: z.boolean().default(true),
         inject: z.boolean().default(true),
         layered: z.boolean().default(true),
-        globalEnabled: z.boolean().default(true),
-        conversationEnabled: z.boolean().default(true),
+        scopeMode: z.union([z.const("conversation"), z.const("global")]).default("conversation"),
         injectMaxChars: z.number().default(8000),
         maxBytes: z.number().default(1024 * 1024),
         order: z.number().default(0.5),
@@ -75,8 +74,7 @@ const Config = z
         enabled: true,
         inject: true,
         layered: true,
-        globalEnabled: true,
-        conversationEnabled: true,
+        scopeMode: "conversation",
         injectMaxChars: 8000,
         maxBytes: 1024 * 1024,
         order: 0.5,
@@ -1028,6 +1026,14 @@ function apply(ctx: any, _config: unknown) {
           const after = Number(payload?.afterSeq ?? -1);
           const logs = bridge.logLines.filter((l) => l.seq > after).slice(-200);
           return { ok: true, value: { logs, lastSeq: bridge.logLines.length ? bridge.logLines[bridge.logLines.length - 1].seq : -1 } };
+        }
+        case "bridge.memory.graph": {
+          try {
+            const graph = memoryHandle?.graph() ?? { nodes: [], edges: [], dir: "", empty: true };
+            return { ok: true, value: graph };
+          } catch (error) {
+            return { ok: true, value: { nodes: [], edges: [], dir: "", empty: true, error: String(error) } };
+          }
         }
         case "bridge.deps.check": {
           const result = await checkDeps(store.config);

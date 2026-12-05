@@ -1,7 +1,8 @@
 // Browser half — combined management page (bridge + persona + model).
 
 import * as React from "react";
-import { Api, type Config, type LogLine, type ModelListResult, type SessionBinding, type WorkspaceInfo } from "./api";
+import { Api, type Config, type LogLine, type ModelListResult, type SessionBinding, type WorkspaceInfo, type GraphNode, type GraphEdge } from "./api";
+import { MemoryGraph3D } from "./graph3d";
 
 const h = React.createElement;
 
@@ -62,6 +63,14 @@ const CSS = `
 
 /* 表单字段 */
 .wc-field{display:flex;flex-direction:column;gap:6px;flex:1;min-width:180px}
+.wc-seg{display:inline-flex;border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.14));border-radius:8px;overflow:hidden;width:fit-content}
+.wc-seg-item{padding:6px 16px;font-size:12px;background:transparent;border:0;color:var(--dsw-alias-label-secondary,#c9c9c9);cursor:pointer;transition:background .15s,color .15s}
+.wc-seg-item:hover{background:var(--dsw-alias-bg-layer-3,rgba(255,255,255,.06))}
+.wc-seg-item+.wc-seg-item{border-left:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.14))}
+.wc-seg-active{background:var(--dsw-alias-bg-accent,#4c8bf5);color:#fff;font-weight:600}
+.wc-graph{display:flex;flex-direction:column;gap:8px;border-radius:10px;background:radial-gradient(circle at 50% 40%,rgba(76,139,245,.10),rgba(0,0,0,.18));overflow:hidden}
+.wc-graph-legend{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:0 12px 10px;font-size:11px;color:var(--dsw-alias-label-tertiary,#8a8a8a)}
+.wc-graph-legend i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px;vertical-align:middle}
 .wc-label{font-size:12px;font-weight:600;color:var(--dsw-alias-label-secondary,#c9c9c9)}
 .wc-input,.wc-select,.wc-textarea{border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.12));background:var(--dsw-alias-bg-layer-3,rgba(255,255,255,.04));color:var(--dsw-alias-label-primary,#e6e6e6);border-radius:8px;padding:7px 11px;font:inherit;font-size:13px;width:100%;transition:border-color .15s}
 .wc-input:focus,.wc-select:focus,.wc-textarea:focus{outline:none;border-color:var(--dsw-alias-state-business-primary,#3964fe)}
@@ -192,6 +201,8 @@ export function WechatPanel(props: { api: Api }) {
   const [workspaceInfo, setWorkspaceInfo] = React.useState<WorkspaceInfo | null>(null);
   const [workspaceInput, setWorkspaceInput] = React.useState("");
   const [workspaceNotice, setWorkspaceNotice] = React.useState<{ kind: "error" | "success"; text: string } | null>(null);
+  const [graphData, setGraphData] = React.useState<{ nodes: GraphNode[]; edges: GraphEdge[]; empty: boolean } | null>(null);
+  const [graphLoading, setGraphLoading] = React.useState(false);
 
   // -- persona state --
   const [personaName, setPersonaName] = React.useState("");
@@ -242,6 +253,18 @@ export function WechatPanel(props: { api: Api }) {
       setWorkspaceInput(info.custom);
     }).catch(() => undefined);
   }, [api, refreshStatus]);
+
+  // 记忆图谱：切到记忆 tab 时按需加载。
+  const refreshGraph = React.useCallback(() => {
+    setGraphLoading(true);
+    void api.memoryGraph()
+      .then((g) => setGraphData({ nodes: g.nodes ?? [], edges: g.edges ?? [], empty: Boolean(g.empty) }))
+      .catch(() => setGraphData({ nodes: [], edges: [], empty: true }))
+      .finally(() => setGraphLoading(false));
+  }, [api]);
+  React.useEffect(() => {
+    if (activeTab === "memory") refreshGraph();
+  }, [activeTab, refreshGraph]);
 
   usePoll(refreshStatus, 2000);
   usePoll(refreshLogs, 1000);
@@ -817,9 +840,25 @@ export function WechatPanel(props: { api: Api }) {
       "div",
       { className: "wc-card" },
       h("div", { className: "wc-card-title" }, "记忆设置"),
-      h(SettingRow, { title: "启用文件式长期记忆", desc: "Agent 用 memory_read / memory_append / memory_rewrite 读写记忆，自动注入提示词", checked: config.memory?.enabled ?? true, onChange: (v) => patch({ memory: { ...(config.memory ?? { inject: true, layered: true, globalEnabled: true, conversationEnabled: true, injectMaxChars: 8000, maxBytes: 1048576, order: 0.5 }), enabled: v } } as any) }),
-      h(SettingRow, { title: "对话记忆", desc: "按微信对端隔离的记忆，只在该对话里可见、可写", checked: config.memory?.conversationEnabled ?? true, onChange: (v) => patch({ memory: { ...config.memory, conversationEnabled: v } } as any) }),
-      h(SettingRow, { title: "全局记忆", desc: "跨所有微信对端共享的记忆，所有对话都能读；Agent 可主动写入", checked: config.memory?.globalEnabled ?? true, onChange: (v) => patch({ memory: { ...config.memory, globalEnabled: v } } as any) }),
+      h(SettingRow, { title: "启用文件式长期记忆", desc: "Agent 用 memory_read / memory_append / memory_rewrite 读写记忆，自动注入提示词", checked: config.memory?.enabled ?? true, onChange: (v) => patch({ memory: { ...(config.memory ?? { inject: true, layered: true, scopeMode: "conversation", injectMaxChars: 8000, maxBytes: 1048576, order: 0.5 }), enabled: v } } as any) }),
+      h("div", { className: "wc-field" },
+        h("span", { className: "wc-label" }, "记忆作用域（二选一）"),
+        h("div", { className: "wc-seg" },
+          [["conversation", "对话记忆", "按微信对端隔离，只在该对话可见、可写"],
+           ["global", "全局记忆", "跨所有微信对端共享，所有对话都能读写"]].map(([key, label, desc]) =>
+            h("button", {
+              key,
+              type: "button",
+              className: `wc-seg-item${(config.memory?.scopeMode ?? "conversation") === key ? " wc-seg-active" : ""}`,
+              title: desc,
+              onClick: () => patch({ memory: { ...config.memory, scopeMode: key as "conversation" | "global" } } as any),
+            }, label),
+          ),
+        ),
+        h("p", { className: "wc-hint" }, (config.memory?.scopeMode ?? "conversation") === "global"
+          ? "全局记忆：所有对话共用同一份记忆，跨对端积累。"
+          : "对话记忆：每个微信对端各自一份记忆，互不干扰。"),
+      ),
       h(SettingRow, { title: "自动注入提示词", desc: "每次装配提示词时注入已启用记忆（对话记忆优先，再拼全局记忆）；关闭则只保留工具，不自动注入", checked: config.memory?.inject ?? true, onChange: (v) => patch({ memory: { ...config.memory, inject: v } } as any) }),
       h(SettingRow, { title: "分层存储", desc: "core.md 存核心 + topics/*.md 存主题，附带主题索引", checked: config.memory?.layered ?? true, onChange: (v) => patch({ memory: { ...config.memory, layered: v } } as any) }),
       h(
@@ -852,7 +891,23 @@ export function WechatPanel(props: { api: Api }) {
           }),
         ),
       ),
-      h("p", { className: "wc-hint" }, "记忆按微信对端隔离（每个好友/群各自一份）。下方列表可管理已绑定的会话。"),
+      h("p", { className: "wc-hint" }, (config.memory?.scopeMode ?? "conversation") === "global"
+        ? "全局记忆：所有对话共用同一份记忆，跨对端积累。"
+        : "对话记忆：每个微信对端各自一份记忆，互不干扰。"),
+      ),
+
+    // -- 记忆图谱（memory tab）--
+    activeTab === "memory" && h(
+      "div",
+      { className: "wc-card" },
+      h("div", { className: "wc-card-title" },
+        "记忆图谱（3D）",
+        h("button", { className: "wc-btn", style: { marginLeft: "auto", padding: "3px 10px" }, disabled: graphLoading, onClick: refreshGraph }, graphLoading ? "加载中…" : "刷新"),
+      ),
+      graphData
+        ? h(MemoryGraph3D, { nodes: graphData.nodes, edges: graphData.edges })
+        : h("p", { className: "wc-hint" }, graphLoading ? "正在读取记忆…" : "切到此页后自动加载。"),
+      h("p", { className: "wc-hint" }, "每个作用域是一个星系：蓝色=作用域，橙色=核心记忆，绿色=主题记忆。拖拽旋转、滚轮缩放、悬停高亮关联。"),
     ),
 
     // -- 会话绑定（memory tab）--

@@ -92,10 +92,12 @@ export interface MemoryConfig {
   enabled: boolean;
   inject: boolean;
   layered: boolean;
-  /** 全局记忆：跨所有微信对端共享，所有对话都能读。 */
-  globalEnabled: boolean;
-  /** 对话记忆：按微信对端隔离，只在该对话可见。 */
-  conversationEnabled: boolean;
+  /**
+   * 记忆作用域，二选一：
+   * - `conversation`：对话记忆，按微信对端隔离，只在该对话可见；
+   * - `global`：全局记忆，跨所有对端共享。
+   */
+  scopeMode: "conversation" | "global";
   injectMaxChars: number;
   maxBytes: number;
   order: number;
@@ -212,7 +214,7 @@ export function defaultConfig(): WechatConnecterConfig {
       timeoutSec: 90,
       maxSeconds: 120,
     },
-    memory: { enabled: true, inject: true, layered: true, globalEnabled: true, conversationEnabled: true, injectMaxChars: 8000, maxBytes: 1024 * 1024, order: 0.5 },
+    memory: { enabled: true, inject: true, layered: true, scopeMode: "conversation", injectMaxChars: 8000, maxBytes: 1024 * 1024, order: 0.5 },
     care: { enabled: false, windows: ["09:00-23:00"], everyMinutes: 90, jitterMinutes: 25, maxPerDay: 6, quietAfterMinutes: 20, targets: [] },
     moments: { enabled: true, autoRead: false, autoLike: false, readIntervalMin: 30 },
     private: {
@@ -273,6 +275,14 @@ export function normalizeConfig(input: unknown): WechatConnecterConfig {
   // 迁移：旧版本默认 enabled=false 又没有开关 UI，用户配置里留着的 false
   // 不是用户主动关的，直接纠正为开启（总开关已从 UI 移除，始终生效）。
   merged.enabled = true;
+  // 记忆作用域二选一：迁移旧配置（globalEnabled/conversationEnabled 两个布尔）
+  // 到 scopeMode。注意要看用户原始配置里有没有 scopeMode——base 默认值已经填了
+  // conversation，若直接判断 merged 会误以为用户已设置而跳过迁移。
+  const rawMem = isObj(u.memory) ? (u.memory as Record<string, unknown>) : {};
+  if (rawMem.scopeMode !== "global" && rawMem.scopeMode !== "conversation") {
+    const legacyGlobal = rawMem.globalEnabled === true && rawMem.conversationEnabled === false;
+    merged.memory.scopeMode = legacyGlobal ? "global" : "conversation";
+  }
   // Coerce enums to valid values.
   if (merged.sendMode !== "front" && merged.sendMode !== "bg" && merged.sendMode !== "auto") {
     merged.sendMode = "auto";

@@ -46,8 +46,7 @@ export interface Config {
     enabled: boolean;
     inject: boolean;
     layered: boolean;
-    globalEnabled: boolean;
-    conversationEnabled: boolean;
+    scopeMode: "conversation" | "global";
     injectMaxChars: number;
     maxBytes: number;
     order: number;
@@ -110,6 +109,21 @@ export interface LogLine {
 export interface LogsResult {
   logs: LogLine[];
   lastSeq: number;
+}
+
+export interface GraphNode {
+  id: string;
+  label: string;
+  type: string;
+  scope: string;
+  size: number;
+  summary?: string;
+}
+
+export interface GraphEdge {
+  source: string;
+  target: string;
+  kind: string;
 }
 
 export interface UpdateCheckResult {
@@ -184,6 +198,9 @@ export class Api {
   }
   checkDeps(): Promise<any> {
     return this.call("bridge.deps.check");
+  }
+  memoryGraph(): Promise<{ nodes: GraphNode[]; edges: GraphEdge[]; dir: string; empty: boolean }> {
+    return this.call("bridge.memory.graph");
   }
   installDeps(): Promise<{ running: boolean; message: string }> {
     return this.call("bridge.deps.install");
