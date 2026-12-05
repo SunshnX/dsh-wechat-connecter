@@ -999,12 +999,32 @@ function apply(ctx: any, _config: unknown) {
           // pip 原始输出不刷进全局日志区（用户只要最新一条），只更新进度快照。
           void installDeps(
             store.config,
-            () => undefined,
+            (line) => { if (line) logger.debug(`[${name}][deps] ${line}`); },
             (p) => { depsProgress = p; },
-          ).then((result) => {
+          ).then(async (result) => {
+            // 安装「成功」但复查仍未装上 → 明确报错（避免只显示准备中就无声结束）。
+            if (result.ok) {
+              const verify = await checkDeps(store.config);
+              if (!verify.wechatautoInstalled) {
+                result = { ok: false, python: result.python, message: `pip 返回成功但 ${result.python} 里仍查不到 wechatauto，请查看日志确认 pip 输出。` };
+              } else {
+                depsResult = verify;
+              }
+            }
             log("info", `[${name}] 依赖安装${result.ok ? "完成" : "失败"}：${result.message}`);
             depsInstalling = false;
             depsResult = result;
+            if (result.ok && result.python) {
+              // 固定安装时用的解释器：保证「检查依赖」和桥接启动都用它，
+              // 避免因候选顺序不稳定导致装完却查不到（另一台电脑的实测问题）。
+              store.patch({ pythonPath: result.python });
+            }
+            // 安装结束后自动复查，UI 直接显示最新状态（不必再手动点检查）。
+            try {
+              if (!depsResult || !("wechatautoInstalled" in depsResult)) {
+                depsResult = await checkDeps(store.config);
+              }
+            } catch { /* ignore */ }
           });
           return { ok: true, value: { running: true, message: "依赖安装已开始。" } };
         }

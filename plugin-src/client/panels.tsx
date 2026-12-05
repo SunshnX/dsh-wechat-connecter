@@ -206,6 +206,9 @@ export function WechatPanel(props: { api: Api }) {
       setConfig(s.config);
       setDepsInstalling(s.depsInstalling);
       setDepsProgress(s.depsProgress ?? null);
+      // 安装依赖结束后宿主半会带最新 depsResult，直接用它刷新显示，
+      // 不必再手动点「检查依赖」（另一台电脑装完仍显示未安装的问题）。
+      if (s.depsResult && !s.depsInstalling) setDepsInfo(s.depsResult);
     } catch {
       /* transient */
     }
@@ -401,7 +404,10 @@ export function WechatPanel(props: { api: Api }) {
         notice ? h("span", { className: notice.kind === "error" ? "wc-error" : "wc-success" }, notice.text) : null,
       ),
       depsInfo
-        ? h("p", { className: "wc-hint" }, `Python: ${depsInfo.python || "—"} ｜ wechatauto: ${depsInfo.wechatautoVersion || "未安装"}`)
+        ? h("div", {},
+            h("p", { className: "wc-hint" }, `Python: ${depsInfo.python || "—"} ｜ wechatauto: ${depsInfo.wechatautoVersion || "未安装"}`),
+            depsInfo.message ? h("p", { className: depsInfo.ok ? "wc-hint" : "wc-error" }, depsInfo.message) : null,
+          )
         : null,
       installProgress,
     ),

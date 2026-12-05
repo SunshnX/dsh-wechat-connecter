@@ -15,6 +15,8 @@ export interface DepCheckResult {
   wechatautoInstalled: boolean;
   wechatautoVersion: string;
   message: string;
+  /** 包已装但 import 失败（缺依赖 / Python 版本不兼容）——诊断用。 */
+  importError?: string;
 }
 
 function runProcess(command: string, args: string[], options: { timeoutMs?: number } = {}) {
@@ -131,22 +133,41 @@ export async function checkDeps(config: WechatConnecterConfig): Promise<DepCheck
     };
   }
   const { python, version } = resolved;
-  const probe = await runProcess(
+  // 第一步：用 importlib.metadata 判断「包是否装上」——不执行 import，
+  // 不会因子依赖缺失 / UIA 初始化失败而误判为未安装。
+  const metaProbe = await runProcess(
     python,
-    ["-c", `import wechatauto; print(getattr(wechatauto, "__version__", "?"))`],
+    ["-c", `import importlib.metadata as m; print(m.version('wechatauto-replica'))`],
     { timeoutMs: 30_000 },
   );
-  const installed = probe.code === 0;
-  const installedVersion = installed ? (probe.stdout.trim() || probe.stderr.trim()) : "";
+  const installed = metaProbe.code === 0;
+  const installedVersion = installed ? (metaProbe.stdout.trim() || metaProbe.stderr.trim()) : "";
+  if (!installed) {
+    return {
+      ok: false,
+      python,
+      pythonVersion: version ?? "",
+      wechatautoInstalled: false,
+      wechatautoVersion: "",
+      message: "wechatauto 未安装。",
+    };
+  }
+
+  // 第二步：验证能否真正 import（桥接能否用它）。失败时给出具体原因，
+  // 而不是让用户对着「未安装」干瞪眼、反复点安装却没反应。
+  const importProbe = await runProcess(python, ["-c", "import wechatauto"], { timeoutMs: 30_000 });
+  const importError = importProbe.code === 0 ? "" : (importProbe.stderr.trim() || importProbe.stdout.trim() || "未知错误");
+  const errorTail = importError.split(/[\r\n]+/).filter(Boolean).slice(-1)[0]?.slice(0, 200) ?? "";
   return {
-    ok: installed,
+    ok: importProbe.code === 0,
     python,
     pythonVersion: version ?? "",
-    wechatautoInstalled: installed,
+    wechatautoInstalled: true,
     wechatautoVersion: installedVersion,
-    message: installed
+    importError: errorTail || undefined,
+    message: importProbe.code === 0
       ? `wechatauto ${installedVersion} 已安装（Python ${version ?? ""}）`
-      : "wechatauto 未安装。",
+      : `wechatauto ${installedVersion} 已安装，但导入失败：${errorTail || "缺少依赖"}`,
   };
 }
 
