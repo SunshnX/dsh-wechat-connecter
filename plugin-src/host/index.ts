@@ -844,8 +844,14 @@ function apply(ctx: any, _config: unknown) {
   }
 
   function handleInbound(msg: InboundMessage) {
-    if (!store.config.enabled) return;
-    if (msg.peerType === "self" || msg.peerType === "system") return;
+    if (!store.config.enabled) {
+      log("debug", `收到 ${msg.username} 的消息，但插件总开关未开启，已忽略`);
+      return;
+    }
+    if (msg.peerType === "self" || msg.peerType === "system") {
+      log("debug", `收到 ${msg.username} 的消息，类型 ${msg.peerType}，已忽略`);
+      return;
+    }
     if (!msg.username) return;
     const peerType: PeerType = msg.peerType === "group" ? "group" : "contact";
     const peer = msg.username;
@@ -864,7 +870,10 @@ function apply(ctx: any, _config: unknown) {
       botParticipatedRecently:
         (lastReplied.get(peer) ?? 0) > Date.now() - 10 * 60 * 1000,
     };
-    if (!shouldReply(store.config, meta)) return;
+    if (!shouldReply(store.config, meta)) {
+      log("debug", `收到 ${peer} 的消息，但未满足回复规则（私聊开关/提及规则），已忽略`);
+      return;
+    }
 
     // 攒入合并缓冲；纯文本走安静窗口，非文本立即 flush（对齐 whale_girl）。
     let batch = pendingBatches.get(peer);
@@ -985,6 +994,7 @@ function apply(ctx: any, _config: unknown) {
             "会话（前10条）：",
             ...(r.items ?? []).map((it: any) =>
               `${it.hasCallback ? "✓" : "✗"} ${it.user}｜水位:${it.watermark}｜最新:${it.latestSeq}｜待处理:${it.lagging}`
+              + (it.latestSeq ? `\n    末条: 发送者=${it.lastSender} 类型=${it.lastType} 内容=${it.lastContent}` : "")
             ),
           ];
           return { ok: true, value: { text: lines.join("\n"), raw: r } };

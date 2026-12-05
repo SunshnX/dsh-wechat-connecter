@@ -191,6 +191,9 @@ def main() -> int:
                             "watermark": info_wm,
                             "latestSeq": seq,
                             "lagging": seq - info_wm,
+                            "lastSender": str(msgs[0].get("sender_username") or "") if msgs else "",
+                            "lastType": str(msgs[0].get("type") or "") if msgs else "",
+                            "lastContent": str(msgs[0].get("content") or "")[:40] if msgs else "",
                         })
                     thread = getattr(lis, "_thread", None) if lis else None
                     emit("listener_diag_result", requestId=cmd.get("requestId"),
@@ -336,6 +339,9 @@ class WeChatRuntime:
             content = str(msg.get("content", "") or "")
             msg_type = msg.get("type")
             sender_username = str(msg.get("sender_username", "") or "")
+            # 每条被 listener 读到的消息都打日志：收不到消息时能确认
+            # 是「桥接没读到」还是「读到后被过滤」。
+            log("info", f"listener 读到消息：会话={username} 发送者={sender_username or '?'} 类型={msg_type or '?'} 内容={content[:40]}")
 
             # 跳过自己发出的消息（sender_username 是本机账号的 wxid），避免
             # 把自己发的话当成对方消息再回复一次。
