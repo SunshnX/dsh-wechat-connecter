@@ -2,17 +2,19 @@
 //
 // 算法参考 dsh-plugin-memory 的 graph-3d：Fibonacci 球面均匀分布 + 透视投影，
 // 支持拖拽旋转、滚轮缩放、hover 高亮邻居。纯函数、确定性布局。
+//
+// 关键点：viewBox 用容器的**实际像素尺寸**做 1:1 映射，字号就是真实像素，
+// 不会因为 SVG 缩放而变小；球半径按容器短边自适应，保证不被裁切。
 
 import * as React from "react";
 import type { GraphEdge, GraphNode } from "./api";
 
 const h = React.createElement;
 
-/** 球面参数。 */
-const RADIUS = 210;
-const FOCAL = 900;
-const CAMERA = 340;
 const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
+const MIN_H = 520;
+/** 透视强度：以球半径为单位，值越大透视越弱（1.33 近端 / 0.8 远端）。 */
+const PERSPECTIVE = 4;
 
 interface P3 {
   id: string;
@@ -29,7 +31,7 @@ interface Projected extends P3 {
 }
 
 /** 按类型排序后用 Fibonacci 球面均匀铺点，同类型聚成连续带。 */
-function spherePositions(nodes: GraphNode[]): P3[] {
+function spherePositions(nodes: GraphNode[], radius: number): P3[] {
   const sorted = [...nodes].sort((a, b) => {
     const byType = String(a.type).localeCompare(String(b.type));
     return byType !== 0 ? byType : String(a.id).localeCompare(String(b.id));
@@ -41,9 +43,9 @@ function spherePositions(nodes: GraphNode[]): P3[] {
     const angle = i * GOLDEN_ANGLE;
     return {
       id: node.id,
-      x: Math.cos(angle) * ring * RADIUS,
-      y: y * RADIUS,
-      z: Math.sin(angle) * ring * RADIUS,
+      x: Math.cos(angle) * ring * radius,
+      y: y * radius,
+      z: Math.sin(angle) * ring * radius,
     };
   });
 }
@@ -58,10 +60,12 @@ function rotate(p: P3, yaw: number, pitch: number): P3 {
   return { id: p.id, x: x1, y: p.y * cp - z1 * sp, z: p.y * sp + z1 * cp };
 }
 
-function project(p: P3, yaw: number, pitch: number, zoom: number, w: number, hgt: number): Projected {
+function project(p: P3, yaw: number, pitch: number, zoom: number, w: number, hgt: number, radius: number): Projected {
   const r = rotate(p, yaw, pitch);
-  const scale = (FOCAL / Math.max(60, FOCAL + r.z + CAMERA)) * zoom;
-  const depth = Math.max(0, Math.min(1, (RADIUS - r.z) / (2 * RADIUS)));
+  // 以半径归一的透视：近端 scale≈1.33、赤道 1、远端 0.8，球体始终占满可用空间。
+  const k = radius * PERSPECTIVE;
+  const scale = (k / Math.max(k * 0.35, k + r.z)) * zoom;
+  const depth = Math.max(0, Math.min(1, (radius - r.z) / (2 * radius)));
   return {
     id: p.id,
     x: r.x,
@@ -86,20 +90,43 @@ export function MemoryGraph3D(props: {
   height?: number;
 }) {
   const { nodes, edges } = props;
-  const H = props.height ?? 380;
-  const W = 640;
+  const wrapRef = React.useRef<HTMLDivElement>(null);
+  const [size, setSize] = React.useState({ w: 640, h: props.height ?? MIN_H });
 
   const [yaw, setYaw] = React.useState(0.4);
-  const [pitch, setPitch] = React.useState(-0.25);
+  const [pitch, setPitch] = React.useState(-0.22);
   const [zoom, setZoom] = React.useState(1);
   const [hover, setHover] = React.useState<string | null>(null);
   const drag = React.useRef<{ x: number; y: number; yaw: number; pitch: number } | null>(null);
+  const [dragging, setDragging] = React.useState(false);
 
-  const base = React.useMemo(() => spherePositions(nodes), [nodes]);
+  // 容器尺寸：用实际像素做 viewBox，字号 1:1，不会被 SVG 缩放压小。
+  React.useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      setSize({
+        w: Math.max(300, Math.round(rect.width)),
+        h: Math.max(320, Math.round(props.height ?? MIN_H)),
+      });
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [props.height]);
+
+  const W = size.w;
+  const H = size.h;
+  // 球半径按短边自适应（0.32 留出边缘标签空间，保证不被裁切）。
+  const radius = Math.min(W, H) * 0.32;
+
+  const base = React.useMemo(() => spherePositions(nodes, radius), [nodes, radius]);
 
   const projected = React.useMemo(
-    () => base.map((p) => project(p, yaw, pitch, zoom, W, H)).sort((a, b) => a.z - b.z),
-    [base, yaw, pitch, zoom, H],
+    () => base.map((p) => project(p, yaw, pitch, zoom, W, H, radius)).sort((a, b) => a.z - b.z),
+    [base, yaw, pitch, zoom, W, H, radius],
   );
 
   const byId = React.useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
@@ -116,42 +143,70 @@ export function MemoryGraph3D(props: {
     return s;
   }, [hover, edges]);
 
-  if (nodes.length === 0) {
-    return h("p", { className: "wc-hint" }, "记忆为空，暂无可视化内容。Agent 写入记忆后这里会生成 3D 图谱。");
-  }
+  // 滚轮必须用原生监听 + passive:false，否则 preventDefault 无效，页面会跟着滚。
+  React.useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setZoom((z) => Math.max(0.45, Math.min(3, z * (e.deltaY > 0 ? 0.9 : 1.1))));
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
 
   const onDown = (e: React.PointerEvent) => {
     drag.current = { x: e.clientX, y: e.clientY, yaw, pitch };
-    (e.target as Element).setPointerCapture?.(e.pointerId);
+    setDragging(true);
+    (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
   };
   const onMove = (e: React.PointerEvent) => {
     if (!drag.current) return;
     const dx = e.clientX - drag.current.x;
     const dy = e.clientY - drag.current.y;
-    setYaw(drag.current.yaw + dx * 0.008);
-    setPitch(Math.max(-1.2, Math.min(1.2, drag.current.pitch + dy * 0.008)));
+    setYaw(drag.current.yaw + dx * 0.007);
+    setPitch(Math.max(-1.3, Math.min(1.3, drag.current.pitch + dy * 0.007)));
   };
-  const onUp = () => { drag.current = null; };
-  const onWheel = (e: React.WheelEvent) => {
-    e.preventDefault();
-    setZoom((z) => Math.max(0.45, Math.min(2.4, z * (e.deltaY > 0 ? 0.92 : 1.08))));
-  };
+  const onUp = () => { drag.current = null; setDragging(false); };
+
+  if (nodes.length === 0) {
+    return h("p", { className: "wc-hint" }, "记忆为空，暂无可视化内容。Agent 写入记忆后这里会生成 3D 图谱。");
+  }
+
+  const labelFont = 12;
 
   return h(
     "div",
-    { className: "wc-graph" },
+    { className: "wc-graph", ref: wrapRef, style: { minHeight: H } },
     h(
       "svg",
       {
         viewBox: `0 0 ${W} ${H}`,
-        width: "100%",
-        style: { touchAction: "none", cursor: drag.current ? "grabbing" : "grab", display: "block" },
+        width: W,
+        height: H,
+        style: { touchAction: "none", cursor: dragging ? "grabbing" : "grab", display: "block", userSelect: "none" },
         onPointerDown: onDown,
         onPointerMove: onMove,
         onPointerUp: onUp,
         onPointerLeave: onUp,
-        onWheel,
       },
+      // 球体轮廓：主圆 + 随俯仰压扁的赤道椭圆，给"球"一个明确的边界
+      h(
+        "g",
+        { opacity: 0.5 },
+        h("circle", {
+          cx: W / 2, cy: H / 2, r: radius * zoom,
+          fill: "none", stroke: "rgba(120,150,210,.18)", strokeWidth: 1,
+          strokeDasharray: "4 6",
+        }),
+        h("ellipse", {
+          cx: W / 2, cy: H / 2,
+          rx: radius * zoom,
+          ry: Math.max(2, radius * zoom * Math.abs(Math.sin(pitch))),
+          fill: "none", stroke: "rgba(120,150,210,.14)", strokeWidth: 1,
+        }),
+      ),
       // 连线
       h(
         "g",
@@ -165,44 +220,57 @@ export function MemoryGraph3D(props: {
           return h("line", {
             key: `e${i}`,
             x1: a.sx, y1: a.sy, x2: b.sx, y2: b.sy,
-            stroke: active ? "#4c8bf5" : "rgba(150,160,180,.28)",
-            strokeWidth: active ? 1.6 : 0.9,
-            opacity: dim ? 0.18 : 1,
+            stroke: active ? "#4c8bf5" : "rgba(150,160,180,.30)",
+            strokeWidth: active ? 2 : 1,
+            opacity: dim ? 0.15 : 1,
           });
         }),
       ),
-      // 节点
+      // 节点 + 标签
       h(
         "g",
         null,
         projected.map((p) => {
           const node = byId.get(p.id);
           if (!node) return null;
-          const r = (node.type === "scope" ? 9 : 5.5) * p.scale;
+          const baseR = node.type === "scope" ? 10 : 6.5;
+          const r = Math.max(3, baseR * p.scale);
           const dim = hover && !neighbors.has(p.id);
+          // 靠前的节点常显标签，字号固定 12px 不随 scale 缩小。
+          const showLabel = p.depth > 0.42 || hover === p.id;
+          const label = node.label.length > 16 ? node.label.slice(0, 16) + "…" : node.label;
           return h(
             "g",
-            { key: p.id, onMouseEnter: () => setHover(p.id), onMouseLeave: () => setHover(null), style: { cursor: "pointer" } },
+            {
+              key: p.id,
+              onMouseEnter: () => { if (!dragging) setHover(p.id); },
+              onMouseLeave: () => setHover(null),
+              style: { cursor: "pointer" },
+            },
             h("circle", {
-              cx: p.sx, cy: p.sy, r: Math.max(2, r),
+              cx: p.sx, cy: p.sy, r,
               fill: TYPE_COLORS[node.type] ?? "#8b8f96",
-              opacity: dim ? 0.22 : 0.35 + p.depth * 0.65,
-              stroke: hover === p.id ? "#fff" : "transparent",
-              strokeWidth: hover === p.id ? 1.5 : 0,
+              opacity: dim ? 0.2 : 0.45 + p.depth * 0.55,
+              stroke: hover === p.id ? "#fff" : "rgba(255,255,255,.25)",
+              strokeWidth: hover === p.id ? 2 : 0.8,
             }),
-            // 靠前的节点显示标签
-            p.depth > 0.62 || hover === p.id
+            showLabel
               ? h(
                   "text",
                   {
-                    x: p.sx + r + 3,
-                    y: p.sy + 3,
-                    fontSize: 9,
-                    fill: hover === p.id ? "#fff" : "rgba(220,225,235,.75)",
-                    opacity: dim ? 0.2 : 1,
+                    x: p.sx + r + 4,
+                    y: p.sy + labelFont * 0.35,
+                    fontSize: labelFont,
+                    fontWeight: hover === p.id ? 600 : 400,
+                    fill: hover === p.id ? "#fff" : "rgba(228,232,240,.92)",
+                    opacity: dim ? 0.18 : 1,
+                    stroke: "rgba(0,0,0,.55)",
+                    strokeWidth: 3,
+                    paintOrder: "stroke",
+                    strokeLinejoin: "round",
                     style: { pointerEvents: "none" },
                   },
-                  node.label.length > 14 ? node.label.slice(0, 14) + "…" : node.label,
+                  label,
                 )
               : null,
           );
@@ -215,7 +283,7 @@ export function MemoryGraph3D(props: {
       h("span", null, h("i", { style: { background: TYPE_COLORS.scope } }), "作用域"),
       h("span", null, h("i", { style: { background: TYPE_COLORS.core } }), "核心"),
       h("span", null, h("i", { style: { background: TYPE_COLORS.topic } }), "主题"),
-      h("span", { className: "wc-hint" }, `共 ${nodes.length} 个节点 · 拖拽旋转 / 滚轮缩放`),
+      h("span", { className: "wc-hint" }, `${nodes.length} 个节点 · 拖拽旋转 / 滚轮缩放 · ${Math.round(zoom * 100)}%`),
     ),
   );
 }

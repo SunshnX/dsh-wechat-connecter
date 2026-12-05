@@ -68,8 +68,8 @@ const CSS = `
 .wc-seg-item:hover{background:var(--dsw-alias-bg-layer-3,rgba(255,255,255,.06))}
 .wc-seg-item+.wc-seg-item{border-left:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.14))}
 .wc-seg-active{background:var(--dsw-alias-bg-accent,#4c8bf5);color:#fff;font-weight:600}
-.wc-graph{display:flex;flex-direction:column;gap:8px;border-radius:10px;background:radial-gradient(circle at 50% 40%,rgba(76,139,245,.10),rgba(0,0,0,.18));overflow:hidden}
-.wc-graph-legend{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:0 12px 10px;font-size:11px;color:var(--dsw-alias-label-tertiary,#8a8a8a)}
+.wc-graph{display:flex;flex-direction:column;border-radius:10px;background:radial-gradient(circle at 50% 45%,rgba(76,139,245,.12),rgba(0,0,0,.20));overflow:hidden;position:relative}
+.wc-graph-legend{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:6px 12px 8px;font-size:11px;color:var(--dsw-alias-label-tertiary,#8a8a8a);border-top:1px solid rgba(255,255,255,.06)}
 .wc-graph-legend i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px;vertical-align:middle}
 .wc-label{font-size:12px;font-weight:600;color:var(--dsw-alias-label-secondary,#c9c9c9)}
 .wc-input,.wc-select,.wc-textarea{border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.12));background:var(--dsw-alias-bg-layer-3,rgba(255,255,255,.04));color:var(--dsw-alias-label-primary,#e6e6e6);border-radius:8px;padding:7px 11px;font:inherit;font-size:13px;width:100%;transition:border-color .15s}
