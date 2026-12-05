@@ -527,17 +527,46 @@ class WeChatRuntime:
         if current and not any_chat_name_matches(current, self._names_for(who)):
             log("warn", f"[front] 当前会话 {current!r} 与目标 {who} 不符，放弃发送")
             return
-        # 快速路径：复用上次成功发送缓存的输入框坐标，不再重新探测。
-        box = getattr(gui, "_last_input_box", None)
-        if box is not None and gui.input_text(text, box=box, fast=True):
-            if gui.click_send(fast=True):
-                log("info", f"[front] 已发送给 {who}")
+        # 首选：UIA 直接发送（uia.send_text）。它在回车前用 UIA 回读输入框
+        # 内容做比对，不依赖「截屏像素判断是否有字」——那条路在缩放/遮挡/
+        # 富文本输入框下会误判，导致 input_text 反复「全选-删除-粘贴」，
+        # 用户看到的就是输入框无限循环。UIA 路径失败会自动 Ctrl+A Delete 清空。
+        try:
+            uia = gui._get_uia()  # noqa: SLF001
+        except Exception:  # noqa: BLE001
+            uia = None
+        if uia is not None:
+            try:
+                if uia.send_text(text):
+                    log("info", f"[front] 已发送给 {who}")
+                    return
+                log("warn", f"[front] UIA 发送未确认（内容未落入输入框），放弃本条")
                 return
-        # 完整路径（会重新探测输入框并缓存，供下次快速路径使用）。
-        if gui.input_text(text) and gui.click_send():
+            except Exception as exc:  # noqa: BLE001
+                log("warn", f"[front] UIA 发送异常：{exc}")
+                return
+
+        # 兜底：没有 UIA 时走坐标方式，且只尝试一次 fast 路径（不做 6 次重试）。
+        box = getattr(gui, "_last_input_box", None) or gui.get_input_box()
+        if box and gui.input_text(text, box=box, fast=True) and gui.click_send(fast=True):
+            gui._last_input_box = box  # noqa: SLF001
             log("info", f"[front] 已发送给 {who}")
         else:
-            log("warn", f"[front] 发送失败：{who}")
+            self._clear_input_box(gui)
+            log("warn", f"[front] 发送失败：{who}（已清空输入框，未发送）")
+
+    def _clear_input_box(self, gui) -> None:
+        """发送失败后清空输入框，避免半截文字残留在聊天窗口里。"""
+        try:
+            from wechatauto.guia import VK_A, VK_DELETE  # noqa: PLC0415
+            box = getattr(gui, "_last_input_box", None) or gui.get_input_box()
+            if not box:
+                return
+            if gui.focus_input(box):
+                gui._input.key(VK_A, ctrl=True)  # noqa: SLF001
+                gui._input.key(VK_DELETE)  # noqa: SLF001
+        except Exception as exc:  # noqa: BLE001
+            log("debug", f"清空输入框失败：{exc}")
 
     def _send_background(self, who: str, text: str) -> bool:
         # 测试版 v2：完整 SPI_SETSCREENREADER + accessibility gate + FindAll + PostMessage 方案
