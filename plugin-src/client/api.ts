@@ -55,6 +55,7 @@ export interface Config {
     enabled: boolean;
     replyStrategy: "always" | "mention";
     triggerWords: string[];
+    timestamp: boolean;
   };
   group: {
     enabled: boolean;

@@ -588,6 +588,7 @@ export function WechatPanel(props: { api: Api }) {
         h("input", { className: "wc-input", value: config.botName, placeholder: "小鲸", onChange: (e: any) => patch({ botName: e.target.value }) }),
       ),
       h(SettingRow, { title: "私聊回复", checked: config.private.enabled, onChange: (v) => patch({ private: { ...config.private, enabled: v } } as any) }),
+      h(SettingRow, { title: "私聊消息带时间戳", desc: "每条消息前加发送时间（如 [2026-12-07 22:56:47]），避免模型把不同时段的消息混为一时，导致回复时间错乱", checked: config.private.timestamp ?? true, onChange: (v) => patch({ private: { ...config.private, timestamp: v } } as any) }),
       h(SettingRow, { title: "群聊回复", checked: config.group.enabled, onChange: (v) => patch({ group: { ...config.group, enabled: v } } as any) }),
       h(SettingRow, { title: "群聊需 @ / 点名才回复", checked: config.group.requireAt, onChange: (v) => patch({ group: { ...config.group, requireAt: v } } as any) }),
       h(SettingRow, { title: "长回复拆成多条短气泡", desc: "像真人发微信一样分段", checked: config.humanize.splitLongReply, onChange: (v) => patch({ humanize: { ...config.humanize, splitLongReply: v } } as any) }),

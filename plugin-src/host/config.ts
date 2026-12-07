@@ -16,6 +16,8 @@ export interface PrivateChatConfig {
   /** 私聊回复策略：always 始终回复；mention 仅在包含点名/触发词时回复。 */
   replyStrategy: "always" | "mention";
   triggerWords: string[];
+  /** 私聊增强：给每条入站消息加发送时间戳，避免模型把跨时段的消息混在一起。 */
+  timestamp: boolean;
 }
 
 export interface GroupChatConfig {
@@ -221,6 +223,7 @@ export function defaultConfig(): WechatConnecterConfig {
       enabled: true,
       replyStrategy: "always",
       triggerWords: [],
+      timestamp: true,
     },
     group: {
       enabled: true,

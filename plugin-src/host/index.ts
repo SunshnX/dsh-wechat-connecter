@@ -109,8 +109,9 @@ const Config = z
         enabled: z.boolean().default(true),
         replyStrategy: z.union([z.const("always"), z.const("mention")]).default("always"),
         triggerWords: z.array(z.string()).default([]),
+        timestamp: z.boolean().default(true),
       })
-      .default({ enabled: true, replyStrategy: "always", triggerWords: [] }),
+      .default({ enabled: true, replyStrategy: "always", triggerWords: [], timestamp: true }),
     group: z
       .object({
         enabled: z.boolean().default(true),
@@ -752,16 +753,41 @@ function apply(ctx: any, _config: unknown) {
     }
   }
 
+  /**
+   * 把微信消息的 createTime 归一成 Date。
+   * 微信库里的时间戳可能是 10 位（秒）或 13 位（毫秒），缺失/非法时回退到当前时间，
+   * 绝不让时间字段把消息本身搞丢。
+   */
+  function stampDate(raw?: number): Date {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return new Date();
+    const ms = n > 1e12 ? n : n * 1000;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? new Date() : d;
+  }
+
+  /** 形如 `2026-12-07 22:56:47`（本地时间，各段补零）。 */
+  function formatStamp(raw?: number): string {
+    const d = stampDate(raw);
+    const p = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  }
+
+  /** 私聊时间戳开关打开时，给正文加上 `[时间] ` 前缀。 */
+  function withStamp(peerType: PeerType, msg: InboundMessage, body: string): string {
+    if (peerType !== "contact" || !store.config.private.timestamp) return body;
+    return `[${formatStamp(msg.createTime)}] ${body}`;
+  }
+
   function buildInboundText(peerType: PeerType, msg: InboundMessage): string {
     // 语音消息：明确告诉模型这是语音转文字，避免模型把转写当成用户手打的字面量。
     // 识别失败时 content 仍是「[语音]」占位，不再重复加前缀。
     const isVoice = msg.messageType === "语音";
     const body = isVoice && msg.content !== "[语音]" ? `[语音消息] ${msg.content}` : msg.content;
     if (peerType === "group") {
-      const sender = msg.senderName || msg.senderId || "群友";
-      return `[群聊消息] ${sender} 说：${body}`;
+      return `[群聊消息] ${msg.senderName || msg.senderId || "群友"} 说：${body}`;
     }
-    return body;
+    return withStamp(peerType, msg, body);
   }
 
   /** 把一条（可能已合并的）消息投进该 peer 的串行队列处理。 */
@@ -784,9 +810,11 @@ function apply(ctx: any, _config: unknown) {
     const parts: string[] = [];
     for (const m of run) {
       if (m === first && peerType === "group") {
+        // 群聊首条保留「谁说的」前缀。
         parts.push(buildInboundText(peerType, m));
       } else {
-        parts.push(m.content ?? "");
+        // 私聊连发的每条都带自己的时间戳，合并后仍能看出先后与间隔。
+        parts.push(withStamp(peerType, m, m.content ?? ""));
       }
     }
     return {
