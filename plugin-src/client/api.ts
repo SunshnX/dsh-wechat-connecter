@@ -16,6 +16,7 @@ export interface BridgeStatus {
   depsResult: { ok: boolean; message: string } | null;
   depsProgress: { percent: number; phase: string; line: string; done: boolean } | null;
   updating: boolean;
+  updateProgress: { percent: number; phase: string; line: string; done: boolean } | null;
   updateResult: { ok: boolean; message: string } | null;
   config: Config;
 }
@@ -118,7 +119,10 @@ export interface GraphNode {
   type: string;
   scope: string;
   size: number;
+  degree: number;
   summary?: string;
+  mtime?: number;
+  tags?: string[];
 }
 
 export interface GraphEdge {
@@ -200,7 +204,7 @@ export class Api {
   checkDeps(): Promise<any> {
     return this.call("bridge.deps.check");
   }
-  memoryGraph(): Promise<{ nodes: GraphNode[]; edges: GraphEdge[]; dir: string; empty: boolean }> {
+  memoryGraph(): Promise<{ nodes: GraphNode[]; edges: GraphEdge[]; dir: string; empty: boolean; stats?: { scopes: number; files: number; links: number; tags: number } }> {
     return this.call("bridge.memory.graph");
   }
   installDeps(): Promise<{ running: boolean; message: string }> {

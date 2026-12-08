@@ -47,8 +47,12 @@ export async function findReleaseAsset(repo: string, tag: string): Promise<Updat
   };
 }
 
-/** 下载 tgz 到临时目录，返回本地路径。 */
-export async function downloadTgz(url: string, fileName: string): Promise<string> {
+/** 下载 tgz 到临时目录，返回本地路径。onProgress 回调 0~1 或 -1（未知总长）。 */
+export async function downloadTgz(
+  url: string,
+  fileName: string,
+  onProgress?: (fraction: number, received: number, total: number) => void,
+): Promise<string> {
   const dir = join(tmpdir(), "dsh-wechat-connecter-updates");
   mkdirSync(dir, { recursive: true });
   const dest = join(dir, fileName);
@@ -56,7 +60,21 @@ export async function downloadTgz(url: string, fileName: string): Promise<string
     headers: { Accept: "application/octet-stream", "User-Agent": "dsh-wechat-connecter" },
   });
   if (!res.ok || !res.body) throw new Error(`下载失败：HTTP ${res.status}`);
-  await pipeline(Readable.fromWeb(res.body as any), createWriteStream(dest));
+  const total = Number(res.headers.get("content-length") ?? 0);
+  let received = 0;
+  let lastReport = 0;
+  const source = Readable.fromWeb(res.body as any);
+  source.on("data", (chunk: Buffer) => {
+    received += chunk.length;
+    // 节流：每 5% 或 200KB 报一次，避免刷爆日志。
+    const now = Date.now();
+    if (onProgress && (now - lastReport > 120 || received === total)) {
+      lastReport = now;
+      onProgress(total > 0 ? Math.min(1, received / total) : -1, received, total);
+    }
+  });
+  await pipeline(source, createWriteStream(dest));
+  onProgress?.(1, received, total);
   return dest;
 }
 

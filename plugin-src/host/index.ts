@@ -9,7 +9,7 @@
 //   5. A management RPC surface drives the browser settings card.
 
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync, existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { isAbsolute, join, resolve } from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -211,6 +211,8 @@ function apply(ctx: any, _config: unknown) {
   // 立即更新状态。
   let updating = false;
   let updateResult: { ok: boolean; message: string } | null = null;
+  /** 更新进度：percent 0~100，-1 表示不确定；phase 是阶段名，line 是最新日志行。 */
+  let updateProgress: { percent: number; phase: string; line: string; done: boolean } | null = null;
   // care 状态：上次主动搭话时间 + 今天已发次数（持久化到磁盘，重启不丢）。
   let careLastSentTs = 0;
   let careSentDay = "";
@@ -803,18 +805,18 @@ function apply(ctx: any, _config: unknown) {
     peerQueues.set(peer, next);
   }
 
-  /** 同一发送者连发的纯文本合成一条（同会话、同 sender 才合并）。 */
+  /** 同一条"连发"里的消息：私聊一律合并（含语音/图片/链接），群聊只合并纯文本。 */
   function mergeTextRun(run: InboundMessage[], peerType: PeerType): InboundMessage {
     if (run.length <= 1) return run[0];
     const first = run[0];
     const parts: string[] = [];
     for (const m of run) {
-      if (m === first && peerType === "group") {
-        // 群聊首条保留「谁说的」前缀。
-        parts.push(buildInboundText(peerType, m));
-      } else {
-        // 私聊连发的每条都带自己的时间戳，合并后仍能看出先后与间隔。
+      if (peerType === "group" && m !== first) {
+        // 群聊非首条不再重复「谁说的」，只保留正文。
         parts.push(withStamp(peerType, m, m.content ?? ""));
+      } else {
+        // 私聊每条都走统一拼装：语音标记 + 时间戳都在。
+        parts.push(buildInboundText(peerType, m));
       }
     }
     return {
@@ -826,8 +828,9 @@ function apply(ctx: any, _config: unknown) {
     };
   }
 
-  /** 按发送者切段：群聊里不同人的消息不能并成一条（否则张冠李戴）。 */
-  function splitRuns(msgs: InboundMessage[]): InboundMessage[][] {
+  /** 按发送者切段：群聊里不同人的消息不能并成一条（否则张冠李戴）；私聊始终一段。 */
+  function splitRuns(msgs: InboundMessage[], peerType?: PeerType): InboundMessage[][] {
+    if (peerType === "contact" || msgs.length <= 1) return msgs.length ? [msgs] : [];
     const runs: InboundMessage[][] = [];
     for (const m of msgs) {
       const key = m.senderId ?? m.senderName ?? "";
@@ -847,11 +850,12 @@ function apply(ctx: any, _config: unknown) {
     if (!batch) return;
     pendingBatches.delete(peer);
     if (batch.timer) clearTimeout(batch.timer);
-    const runs = splitRuns(batch.msgs);
+    const runs = splitRuns(batch.msgs, peerType);
     for (const run of runs) {
-      // 只合并纯文本；语音/图片/卡片（识别成文本后）仍按原样逐条。
+      // 私聊连发一律合成一轮（语音/图片/链接也带上）；群聊只合并纯文本，
+      // 语音/图片各自成条，避免不同人的内容拼在一起。
       const allText = run.every((m) => !m.messageType || m.messageType === "文本");
-      const todo = allText ? [mergeTextRun(run, peerType)] : run;
+      const todo = peerType === "contact" || allText ? [mergeTextRun(run, peerType)] : run;
       for (const m of todo) enqueueProcess(peer, peerType, m);
     }
   }
@@ -860,6 +864,7 @@ function apply(ctx: any, _config: unknown) {
   function scheduleBatchFlush(peer: string, peerType: PeerType) {
     const batch = pendingBatches.get(peer);
     if (!batch) return;
+    // 每次新消息进来都先清掉旧计时器 —— 这就是「对方又发一条就重置等待」。
     if (batch.timer) clearTimeout(batch.timer);
     const settle = Math.max(0, store.config.humanize.mergeWindowMs ?? 1500);
     if (settle <= 0) {
@@ -867,9 +872,11 @@ function apply(ctx: any, _config: unknown) {
       return;
     }
     const elapsed = Date.now() - batch.firstAt;
+    // 私聊：安静窗口（每条新消息重置），但设 20s 硬上限防止对方一直发导致永不回复。
+    // 群聊：受 batchMaxWaitMs 限制，避免刷屏时长时间不响应。
     const delay = peerType === "group"
       ? Math.max(0, Math.min(settle, (store.config.group.batchMaxWaitMs ?? 5000) - elapsed))
-      : settle;
+      : Math.max(0, Math.min(settle, 20_000 - elapsed));
     batch.timer = setTimeout(() => flushBatch(peer, peerType), delay);
   }
 
@@ -905,7 +912,8 @@ function apply(ctx: any, _config: unknown) {
       return;
     }
 
-    // 攒入合并缓冲；纯文本走安静窗口，非文本立即 flush（对齐 whale_girl）。
+    // 攒入合并缓冲。私聊一律走安静窗口（语音/图片/链接也合并，等对方说完再回）；
+    // 群聊的非文本仍立即 flush，避免不同人的消息交叉串味。
     let batch = pendingBatches.get(peer);
     if (!batch) {
       batch = { msgs: [], firstAt: Date.now() };
@@ -913,7 +921,8 @@ function apply(ctx: any, _config: unknown) {
     }
     batch.msgs.push(msg);
     const isText = !msg.messageType || msg.messageType === "文本";
-    if (isText) {
+    if (peerType === "contact" || isText) {
+      // 每来一条新消息都会清掉旧定时器重设，等价于「重置等待时间」。
       scheduleBatchFlush(peer, peerType);
     } else {
       flushBatch(peer, peerType);
@@ -922,28 +931,108 @@ function apply(ctx: any, _config: unknown) {
 
   bridge.onMessage = handleInbound;
 
-  /** 解析云端 ASR 的 API Key：用户手填优先，否则复用 DSH 已配置的 DeepSeek Key。 */
+  /** 从 DSH 凭据文件里捞 DeepSeek 相关的 secret/token（.credentials.yaml）。 */
+  function readDshCredentialFile(): string {
+    try {
+      const file = join(resolveDshHome(), ".credentials.yaml");
+      if (!existsSync(file)) return "";
+      const lines = readFileSync(file, "utf8").split(/\r?\n/);
+      let inDeepseek = false;
+      let deepseekIndent = -1;
+      const secrets: string[] = [];
+      const tokens: string[] = [];
+      for (const raw of lines) {
+        const line = raw.replace(/\t/g, "  ");
+        const indent = line.length - line.trimStart().length;
+        const text = line.trim();
+        if (!text || text.startsWith("#")) continue;
+        // 检测顶层 record 名（形如 `deepseek-xxx/yyy:`）
+        if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+:\s*$/.test(text)) {
+          inDeepseek = /^deepseek/i.test(text);
+          deepseekIndent = indent;
+          continue;
+        }
+        // 缩进回到 record 同级说明离开了该 record
+        if (inDeepseek && indent <= deepseekIndent && !text.startsWith("-")) {
+          inDeepseek = false;
+        }
+        if (!inDeepseek) continue;
+        const m = /^(secret|token|apiKey|api_key|value):\s*(.+)$/.exec(text);
+        if (m) {
+          const value = m[2].trim().replace(/^["']|["']$/g, "");
+          if (!value) continue;
+          // secret 更像 API Key，token 次之。
+          if (/^(secret|apiKey|api_key|value)$/.test(m[1])) secrets.push(value);
+          else tokens.push(value);
+        }
+      }
+      return secrets[0] ?? tokens[0] ?? "";
+    } catch {
+      return "";
+    }
+  }
+
+  /**
+   * 解析云端 ASR 的 API Key，四条路依次兜底：
+   * 1) 设置页手填；
+   * 2) DSH 运行时凭据服务（多个 ref 名 + 多种返回形态）；
+   * 3) DSH 凭据文件 ~/.dsh/.credentials.yaml 里 DeepSeek 相关 secret/token；
+   * 4) 环境变量 DEEPSEEK_API_KEY / DEEPSEEK_KEY。
+   */
   async function resolveAsrKey(): Promise<string> {
     const manual = String(store.config.voice?.apiKey ?? "").trim();
     if (manual) return manual;
+
+    // -- 2) DSH 运行时凭据服务 --
     try {
-      const creds = ctx.credentials;
-      if (creds && typeof creds.resolve === "function") {
-        // DSH 的 Key 是「环境变量名引用」，DeepSeek 官方 ref 为 DEEPSEEK_API_KEY。
-        for (const refName of ["DEEPSEEK_API_KEY", "DEEPSEEK_KEY", "OPENAI_API_KEY"]) {
-          try {
-            const resolved = await creds.resolve(refName);
-            if (resolved?.value) {
-              logger.info(`[${name}] 语音识别复用 DSH 的 ${refName}`);
-              return String(resolved.value);
+      const creds: any = ctx.credentials;
+      if (creds) {
+        const refs = [
+          "DEEPSEEK_API_KEY",
+          "DEEPSEEK_KEY",
+          "OPENAI_API_KEY",
+          "deepseek-api-key/default",
+          "deepseek/default",
+        ];
+        const pull = (r: any): string => {
+          if (typeof r === "string") return r.trim();
+          if (!r || typeof r !== "object") return "";
+          if (r.ok === false) return "";
+          return String(r.value ?? r.secret ?? r.token ?? r.apiKey ?? "").trim();
+        };
+        for (const ref of refs) {
+          for (const method of ["resolve", "get", "read"] as const) {
+            if (typeof creds[method] !== "function") continue;
+            try {
+              const value = pull(await creds[method](ref));
+              if (value) {
+                logger.info(`[${name}] 语音识别复用 DSH 凭据（${ref}）`);
+                return value;
+              }
+            } catch {
+              /* 该方法/该 ref 不可用，继续试下一个 */
             }
-          } catch {
-            /* 该 ref 未配置，尝试下一个 */
           }
         }
       }
     } catch (error) {
-      logger.warn(`[${name}] 读取 DSH 凭据失败: ${String(error)}`);
+      logger.warn(`[${name}] 读取 DSH 凭据服务失败: ${String(error)}`);
+    }
+
+    // -- 3) DSH 凭据文件 --
+    const fromFile = readDshCredentialFile();
+    if (fromFile) {
+      logger.info(`[${name}] 语音识别复用 DSH 凭据文件里的 DeepSeek 凭据`);
+      return fromFile;
+    }
+
+    // -- 4) 环境变量 --
+    for (const envName of ["DEEPSEEK_API_KEY", "DEEPSEEK_KEY"]) {
+      const value = String(process.env[envName] ?? "").trim();
+      if (value) {
+        logger.info(`[${name}] 语音识别复用环境变量 ${envName}`);
+        return value;
+      }
     }
     return "";
   }
@@ -1002,6 +1091,7 @@ function apply(ctx: any, _config: unknown) {
               depsResult,
               depsProgress,
               updating,
+              updateProgress,
               updateResult,
               config: store.config,
             },
@@ -1253,22 +1343,55 @@ function apply(ctx: any, _config: unknown) {
           if (!cli) return fail("no-cli", "未找到 DSH 命令行工具（dsh.cmd），无法自动更新。请用 README 里的方式手动安装。");
           updating = true;
           updateResult = null;
+          updateProgress = { percent: 0, phase: "检查更新", line: "", done: false };
           void (async () => {
             try {
               log("info", `[${name}] 开始更新到 ${check.latestVersion}…`);
+              updateProgress = { percent: 6, phase: "获取安装包信息", line: "", done: false };
               const asset = await findReleaseAsset(store.config.github.repo, `v${check.latestVersion}`);
               if (!asset) throw new Error("release 里找不到 dsh-wechat-connecter-*.tgz 安装包");
-              const tgz = await downloadTgz(asset.downloadUrl, asset.assetName);
-              log("info", `[${name}] 已下载 ${asset.assetName}，正在安装…`);
-              const result = await installTgz(cli, currentProfile(), tgz, (line) => {
-                if (line) logger.debug(`[${name}][update] ${line}`);
+              updateProgress = { percent: 10, phase: "下载安装包", line: asset.assetName, done: false };
+              const tgz = await downloadTgz(asset.downloadUrl, asset.assetName, (fraction, received, total) => {
+                // 下载占总进度的 10% ~ 55%。
+                const percent = fraction < 0
+                  ? -1
+                  : Math.round(10 + fraction * 45);
+                const mb = (n: number) => (n / 1024 / 1024).toFixed(1);
+                updateProgress = {
+                  percent,
+                  phase: "下载安装包",
+                  line: total > 0 ? `${mb(received)} / ${mb(total)} MB` : `${mb(received)} MB`,
+                  done: false,
+                };
               });
+              log("info", `[${name}] 已下载 ${asset.assetName}，正在安装…`);
+              updateProgress = { percent: 58, phase: "安装插件", line: "dsh plugin add …", done: false };
+              const result = await installTgz(cli, currentProfile(), tgz, (line) => {
+                if (line) {
+                  logger.debug(`[${name}][update] ${line}`);
+                  // 安装阶段没有精确进度，用输出行推进 58% → 95%（到 95 封顶）。
+                  const cur = updateProgress?.percent ?? 58;
+                  updateProgress = {
+                    percent: Math.min(95, Math.max(58, cur + 2)),
+                    phase: "安装插件",
+                    line: line.slice(0, 120),
+                    done: false,
+                  };
+                }
+              });
+              updateProgress = {
+                percent: 100,
+                phase: result.ok ? "完成" : "失败",
+                line: "",
+                done: true,
+              };
               updateResult = {
                 ok: result.ok,
                 message: result.ok ? `已更新到 ${check.latestVersion}，请重启 DSH 生效。` : `安装失败：${result.message}`,
               };
               log("info", `[${name}] ${updateResult.message}`);
             } catch (error) {
+              updateProgress = { percent: 100, phase: "失败", line: String(error).slice(0, 120), done: true };
               updateResult = { ok: false, message: `更新失败：${String(error)}` };
               log("warn", `[${name}] ${updateResult.message}`);
             } finally {

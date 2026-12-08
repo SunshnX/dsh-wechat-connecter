@@ -69,8 +69,34 @@ const CSS = `
 .wc-seg-item+.wc-seg-item{border-left:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.14))}
 .wc-seg-active{background:var(--dsw-alias-bg-accent,#4c8bf5);color:#fff;font-weight:600}
 .wc-graph{display:flex;flex-direction:column;border-radius:10px;background:radial-gradient(circle at 50% 45%,rgba(76,139,245,.12),rgba(0,0,0,.20));overflow:hidden;position:relative}
-.wc-graph-legend{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:6px 12px 8px;font-size:11px;color:var(--dsw-alias-label-tertiary,#8a8a8a);border-top:1px solid rgba(255,255,255,.06)}
+.wc-graph-legend{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:8px 12px;font-size:11px;color:var(--dsw-alias-label-tertiary,#8a8a8a);border-top:1px solid rgba(255,255,255,.06)}
 .wc-graph-legend i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px;vertical-align:middle}
+.wc-graph-wrap{display:flex;flex-direction:column;gap:8px}
+.wc-graph-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.wc-graph-search{flex:1;min-width:140px;background:rgba(255,255,255,.04);border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.12));border-radius:8px;padding:6px 10px;font-size:12px;color:var(--dsw-alias-label-primary,#e6e6e6);outline:none}
+.wc-graph-search:focus{border-color:rgba(90,162,255,.5)}
+.wc-graph-stats{font-size:11px;color:var(--dsw-alias-label-tertiary,#8a8a8a);white-space:nowrap}
+.wc-legend-item{display:inline-flex;align-items:center;border:0;background:transparent;color:inherit;font:inherit;font-size:11px;padding:2px 6px;border-radius:6px;cursor:pointer}
+.wc-legend-item:hover{background:rgba(255,255,255,.06)}
+.wc-legend-off{opacity:.35;text-decoration:line-through}
+.wc-graph-detail{border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.1));border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:8px;background:rgba(255,255,255,.03)}
+.wc-graph-detail-head{display:flex;align-items:center;gap:8px;font-size:12px}
+.wc-graph-dot{width:9px;height:9px;border-radius:50%;flex-shrink:0}
+.wc-graph-detail-kind{font-size:11px;color:var(--dsw-alias-label-tertiary,#8a8a8a);padding:1px 6px;border-radius:5px;background:rgba(255,255,255,.07)}
+.wc-graph-detail-body{display:flex;flex-wrap:wrap;align-items:center;gap:12px;font-size:11px;color:var(--dsw-alias-label-secondary,#c9c9c9)}
+.wc-graph-path{font-family:ui-monospace,Consolas,monospace;font-size:11px;color:#7cb8ff;background:rgba(90,162,255,.1);padding:2px 7px;border-radius:5px;word-break:break-all}
+.wc-link{color:var(--dsw-alias-label-accent,#5aa2ff);text-decoration:none;border-bottom:1px dashed rgba(90,162,255,.45);word-break:break-all}
+.wc-link:hover{color:#7cb8ff;border-bottom-style:solid}
+.wc-progress{display:flex;flex-direction:column;gap:6px;margin:2px 0 4px}
+.wc-progress-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px;font-size:12px;color:var(--dsw-alias-label-secondary,#c9c9c9)}
+.wc-progress-pct{font-variant-numeric:tabular-nums;font-weight:600;color:var(--dsw-alias-label-primary,#e6e6e6)}
+.wc-progress-track{height:6px;border-radius:999px;background:rgba(255,255,255,.08);overflow:hidden;position:relative}
+.wc-progress-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,#4c8bf5,#6aa8ff);transition:width .25s ease}
+.wc-progress-ok{background:linear-gradient(90deg,#2ea043,#57c96a)}
+.wc-progress-bad{background:linear-gradient(90deg,#d1453b,#f0705f)}
+.wc-progress-indeterminate{width:35%!important;animation:wc-indeterminate 1.1s ease-in-out infinite}
+@keyframes wc-indeterminate{0%{transform:translateX(-100%)}100%{transform:translateX(320%)}}
+.wc-progress-line{font-size:11px;color:var(--dsw-alias-label-tertiary,#8a8a8a);font-family:ui-monospace,Consolas,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wc-label{font-size:12px;font-weight:600;color:var(--dsw-alias-label-secondary,#c9c9c9)}
 .wc-input,.wc-select,.wc-textarea{border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.12));background:var(--dsw-alias-bg-layer-3,rgba(255,255,255,.04));color:var(--dsw-alias-label-primary,#e6e6e6);border-radius:8px;padding:7px 11px;font:inherit;font-size:13px;width:100%;transition:border-color .15s}
 .wc-input:focus,.wc-select:focus,.wc-textarea:focus{outline:none;border-color:var(--dsw-alias-state-business-primary,#3964fe)}
@@ -102,7 +128,7 @@ const CSS = `
 .wc-success{font-size:12px;color:var(--dsw-alias-state-success-primary,#3fb950)}
 
 /* 顶栏分段 tab（对齐壁纸引擎风格） */
-.wc-tabs{display:flex;align-items:center;gap:4px;background:var(--dsw-alias-bg-layer-2,rgba(255,255,255,.03));border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.08));border-radius:10px;padding:4px;overflow-x:auto}
+.wc-tabs{display:flex;align-items:center;gap:4px;background:var(--dsw-alias-bg-layer-2,rgba(20,22,27,.92));border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.08));border-radius:10px;padding:4px;overflow-x:auto;position:sticky;top:0;z-index:30;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);box-shadow:0 4px 12px rgba(0,0,0,.18)}
 .wc-tab{border:0;background:transparent;color:var(--dsw-alias-label-secondary,#c9c9c9);font:inherit;font-size:13px;padding:7px 16px;border-radius:7px;cursor:pointer;white-space:nowrap;transition:all .15s;flex-shrink:0}
 .wc-tab:hover{color:var(--dsw-alias-label-primary,#e6e6e6);background:var(--dsw-alias-bg-layer-3,rgba(255,255,255,.05))}
 .wc-tab-active{background:var(--dsw-alias-bg-layer-4,rgba(255,255,255,.12));color:var(--dsw-alias-label-primary,#e6e6e6);font-weight:600;box-shadow:0 1px 3px rgba(0,0,0,.2)}
@@ -188,6 +214,7 @@ export function WechatPanel(props: { api: Api }) {
   const [depsInfo, setDepsInfo] = React.useState<any>(null);
   const [updateResult, setUpdateResult] = React.useState<any>(null);
   const [updating, setUpdating] = React.useState(false);
+  const [updateProgress, setUpdateProgress] = React.useState<{ percent: number; phase: string; line: string; done: boolean } | null>(null);
   const [updateNotice, setUpdateNotice] = React.useState<{ ok: boolean; message: string } | null>(null);
   const [sessions, setSessions] = React.useState<SessionBinding[]>([]);
   const [models, setModels] = React.useState<ModelListResult | null>(null);
@@ -210,6 +237,7 @@ export function WechatPanel(props: { api: Api }) {
   const [editing, setEditing] = React.useState<string | null>(null);
   const [personaNotice, setPersonaNotice] = React.useState<string | null>(null);
   const [personaError, setPersonaError] = React.useState<string | null>(null);
+  const personaFileRef = React.useRef<HTMLInputElement | null>(null);
 
   const refreshStatus = React.useCallback(async () => {
     try {
@@ -220,6 +248,7 @@ export function WechatPanel(props: { api: Api }) {
       setDepsInstalling(s.depsInstalling);
       setDepsProgress(s.depsProgress ?? null);
       setUpdating(Boolean(s.updating));
+      setUpdateProgress(s.updateProgress ?? null);
       if (s.updateResult && !s.updating) setUpdateNotice(s.updateResult);
       // 安装依赖结束后宿主半会带最新 depsResult，直接用它刷新显示，
       // 不必再手动点「检查依赖」（另一台电脑装完仍显示未安装的问题）。
@@ -266,17 +295,22 @@ export function WechatPanel(props: { api: Api }) {
     if (activeTab === "memory") refreshGraph();
   }, [activeTab, refreshGraph]);
 
-  usePoll(refreshStatus, 2000);
+  // 更新/装依赖进行中时加快轮询，让进度条走得顺；平时 2 秒足够。
+  usePoll(refreshStatus, updating || depsInstalling ? 500 : 2000);
   usePoll(refreshLogs, 1000);
 
-  React.useEffect(() => {
+  // 实时日志自动滚动：用 layoutEffect + 双 rAF 确保 DOM 布局完成后再贴底，
+  // 否则新行还没排版，scrollHeight 仍是旧值，滚到一半就停住了。
+  React.useLayoutEffect(() => {
     const box = logBox.current;
-    if (box && autoScroll) {
-      // 用 rAF 确保在 DOM 提交后再滚动到底，避免读到旧 scrollHeight。
-      requestAnimationFrame(() => {
-        box.scrollTop = box.scrollHeight;
-      });
-    }
+    if (!box || !autoScroll) return;
+    const stick = () => { box.scrollTop = box.scrollHeight; };
+    stick();
+    const raf1 = requestAnimationFrame(() => {
+      stick();
+      requestAnimationFrame(stick);
+    });
+    return () => cancelAnimationFrame(raf1);
   }, [logs, autoScroll]);
 
   if (!config) return h("div", { className: "wc-root" }, h("p", { className: "wc-hint" }, "加载中…"));
@@ -725,6 +759,16 @@ export function WechatPanel(props: { api: Api }) {
       "div",
       { className: "wc-card" },
       h("div", { className: "wc-card-title" }, "更新"),
+      // 项目地址：直接给出仓库主页，方便查 release / 提 issue。
+      h("p", { className: "wc-hint" },
+        "项目地址：",
+        h("a", {
+          href: `https://github.com/${config.github?.repo || "SunshnX/dsh-wechat-connecter"}`,
+          target: "_blank",
+          rel: "noreferrer",
+          className: "wc-link",
+        }, `github.com/${config.github?.repo || "SunshnX/dsh-wechat-connecter"}`),
+      ),
       h(
         "div",
         { className: "wc-actions" },
@@ -732,10 +776,32 @@ export function WechatPanel(props: { api: Api }) {
         h("button", {
           className: "wc-btn wc-btn-primary",
           disabled: busy || updating,
-          onClick: () => run(() => api.installUpdate()),
+          onClick: () => { setUpdateProgress(null); run(() => api.installUpdate()); },
         }, updating ? "更新中…" : "立即更新"),
         updateResult ? h("span", { className: updateResult.hasUpdate ? "wc-error" : "wc-success" }, updateResult.message) : null,
       ),
+      // 进度条：下载阶段按字节推进，安装阶段按 CLI 输出推进。
+      updateProgress
+        ? h(
+            "div",
+            { className: "wc-progress" },
+            h(
+              "div",
+              { className: "wc-progress-head" },
+              h("span", null, updateProgress.phase),
+              h("span", { className: "wc-progress-pct" }, updateProgress.percent < 0 ? "…" : `${updateProgress.percent}%`),
+            ),
+            h(
+              "div",
+              { className: "wc-progress-track" },
+              h("div", {
+                className: `wc-progress-fill${updateProgress.done ? (updateNotice?.ok === false ? " wc-progress-bad" : " wc-progress-ok") : ""}${updateProgress.percent < 0 ? " wc-progress-indeterminate" : ""}`,
+                style: updateProgress.percent < 0 ? undefined : { width: `${Math.max(2, Math.min(100, updateProgress.percent))}%` },
+              }),
+            ),
+            updateProgress.line ? h("div", { className: "wc-progress-line" }, updateProgress.line) : null,
+          )
+        : null,
       updateResult
         ? h("p", { className: "wc-hint" }, `当前 ${updateResult.currentVersion} ｜ 最新 ${updateResult.latestVersion ?? "—"}${updateResult.url ? ` ｜ ${updateResult.url}` : ""}`)
         : null,
@@ -892,9 +958,7 @@ export function WechatPanel(props: { api: Api }) {
           }),
         ),
       ),
-      h("p", { className: "wc-hint" }, (config.memory?.scopeMode ?? "conversation") === "global"
-        ? "全局记忆：所有对话共用同一份记忆，跨对端积累。"
-        : "对话记忆：每个微信对端各自一份记忆，互不干扰。"),
+      h("p", { className: "wc-hint" }, "记忆按所选作用域存储：对话记忆按微信对端隔离，全局记忆所有对话共用。下方列表可管理已绑定的会话。"),
       ),
 
     // -- 记忆图谱（memory tab）--
@@ -908,7 +972,7 @@ export function WechatPanel(props: { api: Api }) {
       graphData
         ? h(MemoryGraph3D, { nodes: graphData.nodes, edges: graphData.edges })
         : h("p", { className: "wc-hint" }, graphLoading ? "正在读取记忆…" : "切到此页后自动加载。"),
-      h("p", { className: "wc-hint" }, "每个作用域是一个星系：蓝色=作用域，橙色=核心记忆，绿色=主题记忆。拖拽旋转、滚轮缩放、悬停高亮关联。"),
+      h("p", { className: "wc-hint" }, "蓝色=作用域、橙色=核心记忆、绿色=主题记忆；节点越大表示关联越多。亮蓝线是正文里的显式链接，紫线是共享标签，淡线是归属关系（点图例可开关）。点击节点看详情，搜索回车可直接飞到目标。"),
     ),
 
     // -- 会话绑定（memory tab）--
@@ -969,6 +1033,33 @@ export function WechatPanel(props: { api: Api }) {
         "div",
         { className: "wc-actions" },
         h("button", { className: "wc-btn wc-btn-primary", onClick: savePersona }, "保存人设"),
+        // 直接导入本地 .md：读成文本填入编辑区，文件名（去扩展名）作为人设名。
+        h("button", { className: "wc-btn", onClick: () => personaFileRef.current?.click() }, "导入 .md"),
+        h("input", {
+          ref: personaFileRef,
+          type: "file",
+          accept: ".md,.markdown,.txt,text/markdown,text/plain",
+          style: { display: "none" },
+          onChange: (e: any) => {
+            const file: File | undefined = e.target.files?.[0];
+            e.target.value = "";  // 允许重复选同一个文件
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = () => {
+              const text = String(reader.result ?? "");
+              if (!text.trim()) { setPersonaError("文件是空的"); return; }
+              setPersonaContent(text);
+              // 名称：优先取正文首个 # 标题，其次文件名；都不覆盖用户已输入的名字。
+              const heading = text.match(/^#\s+(.+)$/m)?.[1]?.trim();
+              const base = file.name.replace(/\.(md|markdown|txt)$/i, "");
+              if (!personaName.trim()) setPersonaName((heading || base).slice(0, 40));
+              setPersonaError(null);
+              setPersonaNotice(`已导入 ${file.name}（${text.length} 字符），确认无误后点「保存人设」`);
+            };
+            reader.onerror = () => setPersonaError("读取文件失败");
+            reader.readAsText(file, "utf-8");
+          },
+        }),
         editing
           ? h("button", { className: "wc-btn", onClick: () => { setEditing(null); setPersonaName(""); setPersonaContent(""); } }, "取消编辑")
           : null,
@@ -1031,7 +1122,7 @@ export function WechatPanel(props: { api: Api }) {
       ),
       h(
         "div",
-        { className: "wc-log", ref: logBox },
+        { className: "wc-log", ref: logBox, onWheel: (e: any) => { if (e.deltaY < 0 && autoScroll) setAutoScroll(false); } },
         logs.length === 0
           ? h("span", { className: "wc-log-line", style: { color: "#6e7681" } }, "暂无日志。启动桥接后会在这里实时显示。")
           : logs.map((l) =>
