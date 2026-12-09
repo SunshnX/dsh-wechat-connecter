@@ -1,13 +1,13 @@
 // Config schema, types, defaults, and disk persistence.
 //
-// All user-facing configuration lives in a single JSON file under
-// `$DSH_HOME/dsh-wechat-connecter/config.json`. The host plugin is the single
-// owner of this file; the browser card reads/writes it through the management
-// RPC endpoints. This keeps the plugin free of DSH settings-service timing
-// subtleties while still surviving restarts.
+// 普通设置在 `config.json`（可以放心备份/查看）；**敏感凭据**（如 ASR 的 API Key）
+// 单独落在 `secrets.json`，权限只给当前用户，且永不通过 RPC 回传明文。
+// 老版本写在 config.json 里的 Key 会在加载时自动迁移过去并清除原字段。
+// 人设等内容仍留在 config.json（属于可编辑的创作内容，不是密钥）。
 
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { createSecretsStore, hardenFile, type SecretsStore } from "./secrets.js";
 
 export type SendMode = "front" | "bg" | "auto";
 
@@ -303,30 +303,57 @@ function isObj(v: unknown): v is Record<string, unknown> {
 export interface ConfigStore {
   config: WechatConnecterConfig;
   configPath: string;
+  /** 敏感凭据文件路径（secrets.json）。 */
+  secretsPath: string;
   /** Reload from disk (returns the fresh config). */
   reload(): WechatConnecterConfig;
   /** Persist a full config object (normalized) to disk and update in-memory. */
   save(next: WechatConnecterConfig): WechatConnecterConfig;
   /** Update a subset of top-level fields (shallow merge) and persist. */
   patch(patch: Partial<WechatConnecterConfig>): WechatConnecterConfig;
+  /** 只改敏感凭据（不影响 config.json）。 */
+  setVoiceApiKey(key: string): void;
 }
 
 /** Create a config store rooted at `baseDir` (usually $DSH_HOME/dsh-wechat-connecter). */
 export function createConfigStore(baseDir: string): ConfigStore {
   const configPath = join(baseDir, "config.json");
   mkdirSync(dirname(configPath), { recursive: true });
+  const secrets: SecretsStore = createSecretsStore(baseDir);
+
+  /** 写盘时把敏感字段剥掉：config.json 永远不含 Key。 */
+  const persistConfig = (cfg: WechatConnecterConfig) => {
+    const voice = { ...(cfg.voice ?? ({} as WechatConnecterConfig["voice"])) };
+    delete (voice as any).apiKey;
+    const onDisk = { ...cfg, voice };
+    writeFileSync(configPath, JSON.stringify(onDisk, null, 2), "utf8");
+    // config.json 里有人设、微信 ID 等隐私内容，也收紧到仅当前用户可读。
+    hardenFile(configPath);
+  };
 
   const load = (): WechatConnecterConfig => {
+    let cfg = defaultConfig();
+    let migrated = false;
     try {
       if (existsSync(configPath)) {
         const raw = readFileSync(configPath, "utf8");
-        return normalizeConfig(JSON.parse(raw));
+        cfg = normalizeConfig(JSON.parse(raw));
+        // 迁移：老版本把 Key 明文写在这，搬到 secrets.json 并清掉原字段。
+        const legacy = String(cfg.voice?.apiKey ?? "").trim();
+        if (legacy) {
+          secrets.patch({ voiceApiKey: legacy });
+          cfg.voice.apiKey = "";
+          migrated = true;
+        }
       }
     } catch (error) {
       // A corrupt config should not take the plugin down; fall back to defaults.
       console.error("[dsh-wechat-connecter] failed to read config:", error);
     }
-    return defaultConfig();
+    // 内存里保留明文供 ASR 使用；落盘时会被剥离。
+    cfg.voice.apiKey = secrets.get().voiceApiKey ?? "";
+    if (migrated) persistConfig(cfg);
+    return cfg;
   };
 
   let config = load();
@@ -336,18 +363,30 @@ export function createConfigStore(baseDir: string): ConfigStore {
       return config;
     },
     configPath,
+    secretsPath: secrets.path,
     reload() {
       config = load();
       return config;
     },
     save(next) {
-      config = normalizeConfig(next);
-      writeFileSync(configPath, JSON.stringify(config, null, 2), "utf8");
+      const normalized = normalizeConfig(next);
+      // Key 进 secrets，config.json 只留空位。
+      const key = String(normalized.voice?.apiKey ?? "");
+      if (key !== (secrets.get().voiceApiKey ?? "")) secrets.patch({ voiceApiKey: key });
+      config = normalized;
+      config.voice.apiKey = key;
+      persistConfig(config);
       return config;
     },
     patch(patch) {
       const next = { ...config, ...patch };
       return store.save(next);
+    },
+    setVoiceApiKey(key) {
+      const trimmed = String(key ?? "");
+      secrets.patch({ voiceApiKey: trimmed });
+      config.voice.apiKey = trimmed;
+      return;
     },
   };
   return store;

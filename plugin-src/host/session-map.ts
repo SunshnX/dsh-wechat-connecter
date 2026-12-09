@@ -5,6 +5,7 @@
 // the same session (via ctx.agents.resume) instead of creating a new one.
 
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
+import { hardenFile } from "./secrets.js";
 import { dirname, join } from "node:path";
 
 export type PeerType = "contact" | "group";
@@ -62,6 +63,8 @@ export function createSessionMapStore(baseDir: string): SessionMapStore {
   const persist = () => {
     try {
       writeFileSync(statePath, JSON.stringify({ peers }, null, 2), "utf8");
+      // 里面有微信 wxid 与备注名，属于隐私，收紧到仅当前用户可读。
+      hardenFile(statePath);
       dirty = false;
     } catch (error) {
       console.error("[dsh-wechat-connecter] failed to write state:", error);

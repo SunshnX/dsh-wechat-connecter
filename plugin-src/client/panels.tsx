@@ -60,6 +60,7 @@ const CSS = `
 .wc-setting-disabled{opacity:.55}
 .wc-setting-disabled .wc-setting-title{color:var(--dsw-alias-label-tertiary,#8a8a8a)}
 .wc-switch-disabled{cursor:not-allowed;filter:grayscale(.6)}
+.wc-key-state{margin-left:8px;font-size:11px;font-weight:400;color:var(--dsw-alias-label-tertiary,#8a8a8a);font-family:ui-monospace,Consolas,monospace}
 .wc-setting-info{display:flex;flex-direction:column;gap:2px}
 .wc-setting-title{font-size:13px;line-height:1.5}
 .wc-setting-desc{font-size:11px;color:var(--dsw-alias-label-tertiary,#8a8a8a);line-height:1.5}
@@ -241,6 +242,8 @@ export function WechatPanel(props: { api: Api }) {
   // 语音凭据可用性：没有可用 Key 时开关禁用（手动填写后刷新）。
   const [voiceCred, setVoiceCred] = React.useState<{ available: boolean; source: string }>({ available: false, source: "none" });
   const [voiceNotice, setVoiceNotice] = React.useState<string | null>(null);
+  // API Key 输入框的本地缓冲：服务端不回传明文，只有用户新输入时才发出去。
+  const [voiceKeyInput, setVoiceKeyInput] = React.useState("");
 
   // -- persona state --
   const [personaName, setPersonaName] = React.useState("");
@@ -306,7 +309,7 @@ export function WechatPanel(props: { api: Api }) {
     if (activeTab === "memory") refreshGraph();
   }, [activeTab, refreshGraph]);
 
-  // 语音凭据状态：首次加载 + 填了 Key 后重查（切到回复页时也刷新）。
+  // 语音凭据状态：切到回复页时刷新（config 已脱敏，直接看 voiceApiKeySet 即可）。
   const refreshVoiceCred = React.useCallback(() => {
     void api.voiceCredential()
       .then((s) => setVoiceCred({ available: Boolean(s.available), source: String(s.source ?? "none") }))
@@ -314,7 +317,7 @@ export function WechatPanel(props: { api: Api }) {
   }, [api]);
   React.useEffect(() => {
     if (activeTab === "reply") refreshVoiceCred();
-  }, [activeTab, refreshVoiceCred, config?.voice?.apiKey]);
+  }, [activeTab, refreshVoiceCred, config?.voiceApiKeySet]);
 
   // 更新/装依赖进行中时加快轮询，让进度条走得顺；平时 2 秒足够。
   usePoll(refreshStatus, updating || depsInstalling ? 500 : 2000);
@@ -348,7 +351,8 @@ export function WechatPanel(props: { api: Api }) {
       .finally(() => setBusy(false));
   };
 
-  const patch = (p: Partial<Config>) => api.setConfig(p).then(setConfig);
+  const patch = (p: Partial<Config>, voiceApiKey?: string | null) =>
+    voiceApiKey === undefined ? api.setConfig(p).then(setConfig) : api.setConfig(p, voiceApiKey).then(setConfig);
 
   const badge =
     status === "running"
@@ -608,17 +612,45 @@ export function WechatPanel(props: { api: Api }) {
               h(
                 "div",
                 { className: "wc-field" },
-                h("span", { className: "wc-label" }, "API Key（留空=用 DSH 的 DeepSeek Key）"),
-                h("input", {
-                  className: "wc-input",
-                  type: "password",
-                  placeholder: "留空自动复用 DSH 凭据",
-                  value: config.voice?.apiKey ?? "",
-                  onChange: (e: any) => {
-                    setVoiceNotice(null);
-                    void patch({ voice: { ...config.voice, apiKey: e.target.value } } as any);
-                  },
-                }),
+                h("span", { className: "wc-label" },
+                  "API Key",
+                  config.voiceApiKeySet
+                    ? h("span", { className: "wc-key-state" }, `已配置 ${config.voiceApiKeyMask ?? ""}`)
+                    : null,
+                ),
+                h(
+                  "div",
+                  { className: "wc-row" },
+                  h("input", {
+                    className: "wc-input",
+                    type: "password",
+                    autoComplete: "new-password",
+                    // 服务端不回传明文，这里只放用户新输入的内容。
+                    placeholder: config.voiceApiKeySet ? "留空则保持现有 Key" : "sk-…",
+                    value: voiceKeyInput,
+                    onChange: (e: any) => { setVoiceNotice(null); setVoiceKeyInput(e.target.value); },
+                    onKeyDown: (e: any) => { if (e.key === "Enter") { e.currentTarget.blur(); } },
+                    onBlur: () => {
+                      const v = voiceKeyInput.trim();
+                      if (!v) return;  // 留空 = 不修改，避免误清
+                      patch({}, v)
+                        .then(() => { setVoiceKeyInput(""); setVoiceNotice("API Key 已更新"); refreshVoiceCred(); })
+                        .catch((err: any) => setVoiceNotice(String(err?.message ?? err ?? "保存失败")));
+                    },
+                  }),
+                  config.voiceApiKeySet
+                    ? h("button", {
+                        className: "wc-btn wc-btn-danger",
+                        onClick: () => {
+                          if (!window.confirm("删除已保存的 API Key？删除后语音识别会立即关闭。")) return;
+                          patch({ voiceRecognition: false }, null)
+                            .then(() => { setVoiceKeyInput(""); setVoiceNotice("API Key 已清除"); refreshVoiceCred(); })
+                            .catch((err: any) => setVoiceNotice(String(err?.message ?? err ?? "清除失败")));
+                        },
+                      }, "清除")
+                    : null,
+                ),
+                h("span", { className: "wc-hint" }, "密钥存放在 secrets.json（仅当前用户可读），不会写进 config.json，也不会回显明文。"),
               ),
             ),
             h(

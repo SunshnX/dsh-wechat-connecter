@@ -26,6 +26,7 @@ import { BridgeProcess, type InboundMessage, type LogLine } from "./bridge";
 import { checkDeps, installDeps, resolvePython, diagnosePywin32, repairPywin32, type DepsProgress } from "./deps";
 import { resolveDshCli, findReleaseAsset, downloadTgz, installTgz, currentProfile } from "./updater";
 import { installMemory } from "./memory";
+import { maskSecret } from "./secrets";
 import { installMomentsTools } from "./moments-tools";
 import { careDue } from "./care";
 
@@ -1093,6 +1094,22 @@ function apply(ctx: any, _config: unknown) {
   // -- management RPC --------------------------------------------------------
   const RPC_ENDPOINT = `${name}/management`;
 
+  /**
+   * 回给前端的配置副本：抹掉所有明文凭据，只给「是否已配置 + 掩码」。
+   * 这样即使前端、日志、调试面板把 config 打出来，也不会泄露 Key。
+   */
+  function sanitizeConfig(cfg: WechatConnecterConfig) {
+    const voice = { ...(cfg.voice ?? {}) };
+    const key = String(voice.apiKey ?? "");
+    delete (voice as any).apiKey;
+    return {
+      ...cfg,
+      voice,
+      voiceApiKeySet: Boolean(key),
+      voiceApiKeyMask: maskSecret(key),
+    };
+  }
+
   async function rpcHandle(method: string, payload: any): Promise<{ ok: boolean; value?: any; error?: { code: string; message: string; details?: object } }> {
     const fail = (code: string, message: string) => ({ ok: false, error: { code, message, details: {} } });
     try {
@@ -1110,7 +1127,7 @@ function apply(ctx: any, _config: unknown) {
               updating,
               updateProgress,
               updateResult,
-              config: store.config,
+              config: sanitizeConfig(store.config),
             },
           };
         }
@@ -1229,7 +1246,7 @@ function apply(ctx: any, _config: unknown) {
           return { ok: true, value: { running: true, message: "依赖安装已开始。" } };
         }
         case "config.get": {
-          return { ok: true, value: store.config };
+          return { ok: true, value: sanitizeConfig(store.config) };
         }
         case "voice.credential": {
           return { ok: true, value: asrCredentialStatus() };
@@ -1241,12 +1258,17 @@ function apply(ctx: any, _config: unknown) {
             const w = String(patch.workspace ?? "").trim();
             if (w && !isAbsolute(w)) return fail("workspace-not-absolute", "工作区必须是绝对路径，或留空使用默认目录。");
           }
+          // 凭据只认服务端显式字段，patch.voice.apiKey 一律忽略（前端拿到的是脱敏值，
+          // 若把空串写回会把真 Key 抹掉）。undefined=不动，""=清除。
+          if (payload && Object.prototype.hasOwnProperty.call(payload, "voiceApiKey")) {
+            store.setVoiceApiKey(String(payload.voiceApiKey ?? ""));
+          }
+          if (patch.voice && typeof patch.voice === "object") {
+            delete (patch.voice as any).apiKey;
+          }
           // 语音识别硬门槛：必须手填 API Key 才能开启（不允许靠自动复用蒙混过关）。
           if (patch.voiceRecognition === true) {
-            const nextVoiceKey = String(
-              ("voice" in patch ? (patch as any).voice?.apiKey : store.config.voice?.apiKey) ?? "",
-            ).trim();
-            if (!nextVoiceKey) {
+            if (!String(store.config.voice?.apiKey ?? "").trim()) {
               return fail(
                 "voice-no-credential",
                 "语音识别需要 API Key：请先在下方填写，再打开开关。",
@@ -1258,7 +1280,7 @@ function apply(ctx: any, _config: unknown) {
           if ("memory" in patch) refreshMemory();
           // 朋友圈配置变更 → 重新调度自动循环。
           if ("moments" in patch) scheduleMoments();
-          return { ok: true, value: next };
+          return { ok: true, value: sanitizeConfig(next) };
         }
         case "workspace.info": {
           return {

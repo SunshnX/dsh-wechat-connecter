@@ -39,10 +39,15 @@ export interface Config {
     baseUrl: string;
     provider: "deepseek" | "openai";
     model: string;
+    /** 服务端永远回传空串（凭据存在 secrets.json，不回显）。要改请用 setConfig 的第二个参数。 */
     apiKey: string;
     timeoutSec: number;
     maxSeconds: number;
   };
+  /** 是否已配置 ASR 密钥。 */
+  voiceApiKeySet?: boolean;
+  /** 掩码提示，如 sk-…a1b2。 */
+  voiceApiKeyMask?: string;
   memory: {
     enabled: boolean;
     inject: boolean;
@@ -234,8 +239,14 @@ export class Api {
   getConfig(): Promise<Config> {
     return this.call("config.get");
   }
-  setConfig(patch: Partial<Config>): Promise<Config> {
-    return this.call("config.set", { patch });
+  /**
+   * 保存配置。voiceApiKey 单独走一个字段：传字符串=设置新 Key，传 null=清除，
+   * 不传=保持原值。这样前端不会因为拿到脱敏的空串而误清凭据。
+   */
+  setConfig(patch: Partial<Config>, voiceApiKey?: string | null): Promise<Config> {
+    const payload: any = { patch };
+    if (voiceApiKey !== undefined) payload.voiceApiKey = voiceApiKey === null ? "" : voiceApiKey;
+    return this.call("config.set", payload);
   }
   savePersona(name: string, content: string): Promise<Config["persona"]> {
     return this.call("persona.save", { name, content });
