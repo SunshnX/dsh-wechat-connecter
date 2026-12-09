@@ -468,10 +468,18 @@ function apply(ctx: any, _config: unknown) {
       const agent = await getOrCreateAgent(peer, peerType, displayName);
 
       // 让模型自主决定是否搭话、搭什么话。
+      // 主动搭话是插件发起的，模型没有"现在几点"的上下文，不注入时间容易出现
+      // 半夜说早上好、隔天还当同一天的情况 —— 这里显式给出完整时间。
       const before = assistantCount(agent);
+      const nowStamp = (() => {
+        const d = new Date();
+        const p = (n: number) => String(n).padStart(2, "0");
+        const week = ["日", "一", "二", "三", "四", "五", "六"][d.getDay()];
+        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}（周${week}）`;
+      })();
       const prompt = peerType === "group"
-        ? `[主动搭话] 现在是主动关心群聊的时机。你可以选择发一句自然的关心/问候，或决定暂不发言（直接回复「(跳过)」即可）。若决定发言，请发一条简短自然的群聊消息。`
-        : `[主动搭话] 现在是主动关心对方的好时机。你可以选择发一句自然的问候或关心（结合你们最近的聊天），或决定暂不打扰（直接回复「(跳过)」即可）。`;
+        ? `[主动搭话] 现在是 ${nowStamp}。这是主动关心群聊的时机。你可以选择发一句自然的关心/问候，或决定暂不发言（直接回复「(跳过)」即可）。若决定发言，请发一条简短自然的群聊消息，问候语要符合当前时段。`
+        : `[主动搭话] 现在是 ${nowStamp}。这是主动关心对方的好时机。你可以选择发一句自然的问候或关心（结合你们最近的聊天），或决定暂不打扰（直接回复「(跳过)」即可）。问候语要符合当前时段（清晨/上午/午后/傍晚/深夜），不要出现时间错位的说法。`;
       await peerScope.run(peer, () => {
         agent.followup({
           id: randomUUID(),
@@ -1037,7 +1045,16 @@ function apply(ctx: any, _config: unknown) {
     return "";
   }
 
-  // -- bridge control --------------------------------------------------------
+  /**
+   * 语音凭据状态，供设置页禁用开关用。
+   * available 只表示「是否可以开启语音识别」= 是否手填了 Key。
+   * source: manual（已填）/ dsh-file（没填但 DSH 隐约有兜底）/ none
+   */
+  function asrCredentialStatus(): { available: boolean; source: string } {
+    if (String(store.config.voice?.apiKey ?? "").trim()) return { available: true, source: "manual" };
+    if (readDshCredentialFile()) return { available: false, source: "dsh-file" };
+    return { available: false, source: "none" };
+  }
   async function startBridge(): Promise<{ ok: boolean; message: string; python?: string }> {
     if (bridge.status === "running" || bridge.status === "starting") {
       return { ok: true, message: "桥接已在运行。" };
@@ -1214,12 +1231,27 @@ function apply(ctx: any, _config: unknown) {
         case "config.get": {
           return { ok: true, value: store.config };
         }
+        case "voice.credential": {
+          return { ok: true, value: asrCredentialStatus() };
+        }
         case "config.set": {
           const patch = payload?.patch ?? {};
           // 工作区若提供则必须是绝对路径（或空=默认）。
           if ("workspace" in patch) {
             const w = String(patch.workspace ?? "").trim();
             if (w && !isAbsolute(w)) return fail("workspace-not-absolute", "工作区必须是绝对路径，或留空使用默认目录。");
+          }
+          // 语音识别硬门槛：必须手填 API Key 才能开启（不允许靠自动复用蒙混过关）。
+          if (patch.voiceRecognition === true) {
+            const nextVoiceKey = String(
+              ("voice" in patch ? (patch as any).voice?.apiKey : store.config.voice?.apiKey) ?? "",
+            ).trim();
+            if (!nextVoiceKey) {
+              return fail(
+                "voice-no-credential",
+                "语音识别需要 API Key：请先在下方填写，再打开开关。",
+              );
+            }
           }
           const next = store.patch(patch);
           // 记忆配置变更 → 热重建注入/工具（text 已是函数，这里主要为 enabled/order 变更）。

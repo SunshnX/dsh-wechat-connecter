@@ -57,6 +57,9 @@ const CSS = `
 
 /* 设置行 */
 .wc-setting{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:7px 0}
+.wc-setting-disabled{opacity:.55}
+.wc-setting-disabled .wc-setting-title{color:var(--dsw-alias-label-tertiary,#8a8a8a)}
+.wc-switch-disabled{cursor:not-allowed;filter:grayscale(.6)}
 .wc-setting-info{display:flex;flex-direction:column;gap:2px}
 .wc-setting-title{font-size:13px;line-height:1.5}
 .wc-setting-desc{font-size:11px;color:var(--dsw-alias-label-tertiary,#8a8a8a);line-height:1.5}
@@ -161,26 +164,31 @@ function usePoll(cb: () => void, ms: number) {
   }, [cb, ms]);
 }
 
-function Switch(props: { checked: boolean; onChange: (v: boolean) => void }) {
+function Switch(props: { checked: boolean; disabled?: boolean; onChange: (v: boolean) => void }) {
   return h(
     "label",
-    { className: "wc-switch" },
-    h("input", { type: "checkbox", checked: props.checked, onChange: (e: any) => props.onChange(e.target.checked) }),
+    { className: "wc-switch" + (props.disabled ? " wc-switch-disabled" : "") },
+    h("input", {
+      type: "checkbox",
+      checked: props.checked,
+      disabled: props.disabled,
+      onChange: (e: any) => { if (!props.disabled) props.onChange(e.target.checked); },
+    }),
     h("span", { className: "wc-slider" }),
   );
 }
 
-function SettingRow(props: { title: string; desc?: string; checked: boolean; onChange: (v: boolean) => void }) {
+function SettingRow(props: { title: string; desc?: string; checked: boolean; disabled?: boolean; onChange: (v: boolean) => void }) {
   return h(
     "div",
-    { className: "wc-setting" },
+    { className: "wc-setting" + (props.disabled ? " wc-setting-disabled" : ""), "aria-disabled": props.disabled || undefined },
     h(
       "div",
       { className: "wc-setting-info" },
       h("div", { className: "wc-setting-title" }, props.title),
       props.desc ? h("div", { className: "wc-setting-desc" }, props.desc) : null,
     ),
-    h(Switch, { checked: props.checked, onChange: props.onChange }),
+    h(Switch, { checked: props.checked, disabled: props.disabled, onChange: props.onChange }),
   );
 }
 
@@ -230,6 +238,9 @@ export function WechatPanel(props: { api: Api }) {
   const [workspaceNotice, setWorkspaceNotice] = React.useState<{ kind: "error" | "success"; text: string } | null>(null);
   const [graphData, setGraphData] = React.useState<{ nodes: GraphNode[]; edges: GraphEdge[]; empty: boolean } | null>(null);
   const [graphLoading, setGraphLoading] = React.useState(false);
+  // 语音凭据可用性：没有可用 Key 时开关禁用（手动填写后刷新）。
+  const [voiceCred, setVoiceCred] = React.useState<{ available: boolean; source: string }>({ available: false, source: "none" });
+  const [voiceNotice, setVoiceNotice] = React.useState<string | null>(null);
 
   // -- persona state --
   const [personaName, setPersonaName] = React.useState("");
@@ -294,6 +305,16 @@ export function WechatPanel(props: { api: Api }) {
   React.useEffect(() => {
     if (activeTab === "memory") refreshGraph();
   }, [activeTab, refreshGraph]);
+
+  // 语音凭据状态：首次加载 + 填了 Key 后重查（切到回复页时也刷新）。
+  const refreshVoiceCred = React.useCallback(() => {
+    void api.voiceCredential()
+      .then((s) => setVoiceCred({ available: Boolean(s.available), source: String(s.source ?? "none") }))
+      .catch(() => setVoiceCred({ available: false, source: "none" }));
+  }, [api]);
+  React.useEffect(() => {
+    if (activeTab === "reply") refreshVoiceCred();
+  }, [activeTab, refreshVoiceCred, config?.voice?.apiKey]);
 
   // 更新/装依赖进行中时加快轮询，让进度条走得顺；平时 2 秒足够。
   usePoll(refreshStatus, updating || depsInstalling ? 500 : 2000);
@@ -533,8 +554,38 @@ export function WechatPanel(props: { api: Api }) {
       h("div", { className: "wc-card-title" }, "回复设置"),
       h(SettingRow, { title: "启动 DSH 自动启动桥接", desc: "打开 DSH 后自动拉起 Python 桥接进程", checked: config.autoStart, onChange: (v) => patch({ autoStart: v }) }),
       h(SettingRow, { title: "定时任务投递", desc: "定时/计划任务在绑定会话里的回复也发到微信", checked: config.scheduledDelivery, onChange: (v) => patch({ scheduledDelivery: v }) }),
-      h(SettingRow, { title: "语音转文字", desc: "对方发的语音用云端识别成文字（复用 DSH 的 DeepSeek Key，无需下载模型）", checked: config.voiceRecognition, onChange: (v) => patch({ voiceRecognition: v }) }),
-      config.voiceRecognition
+      h(SettingRow, {
+        title: "语音转文字",
+        desc: voiceCred.source === "manual"
+          ? "已填写 API Key，对方发的语音会识别成文字"
+          : voiceCred.source === "dsh-file"
+            ? "尚未填写 API Key（检测到 DSH 可能有可复用凭据，仍建议手动填写后再开启）"
+            : "必须先填写 API Key 才能开启语音识别",
+        checked: Boolean(config.voiceRecognition),
+        // 没填 Key 时禁止「打开」；已开启的仍允许「关闭」。
+        disabled: !voiceCred.available && !config.voiceRecognition,
+        onChange: (v) => {
+          if (v && !voiceCred.available) {
+            setVoiceNotice("无法开启：请先在下方填写 API Key");
+            return;
+          }
+          patch({ voiceRecognition: v }).catch((err: any) => setVoiceNotice(String(err?.message ?? err ?? "开启失败")));
+        },
+      }),
+      !voiceCred.available
+        ? h("p", { className: config.voiceRecognition ? "wc-error" : "wc-hint" },
+            config.voiceRecognition
+              ? "语音转文字虽已开启，但还没有 API Key，识别会失败。请填写或关闭该开关。"
+              : "语音识别已锁定：请先在下方填写 API Key。")
+        : null,
+      voiceNotice
+        ? h("p", { className: "wc-error" }, voiceNotice)
+        : null,
+      voiceNotice
+        ? h("p", { className: "wc-error" }, voiceNotice)
+        : null,
+      // 凭据不可用时也要露出输入框，否则用户无处填写、永远解不开锁。
+      (config.voiceRecognition || !voiceCred.available)
         ? h(
             "div",
             { className: "wc-section" },
@@ -563,7 +614,10 @@ export function WechatPanel(props: { api: Api }) {
                   type: "password",
                   placeholder: "留空自动复用 DSH 凭据",
                   value: config.voice?.apiKey ?? "",
-                  onChange: (e: any) => patch({ voice: { ...config.voice, apiKey: e.target.value } } as any),
+                  onChange: (e: any) => {
+                    setVoiceNotice(null);
+                    void patch({ voice: { ...config.voice, apiKey: e.target.value } } as any);
+                  },
                 }),
               ),
             ),

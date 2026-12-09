@@ -207,6 +207,9 @@ export class Api {
   memoryGraph(): Promise<{ nodes: GraphNode[]; edges: GraphEdge[]; dir: string; empty: boolean; stats?: { scopes: number; files: number; links: number; tags: number } }> {
     return this.call("bridge.memory.graph");
   }
+  voiceCredential(): Promise<{ available: boolean; source: string }> {
+    return this.call("voice.credential");
+  }
   installDeps(): Promise<{ running: boolean; message: string }> {
     return this.call("bridge.deps.install");
   }
