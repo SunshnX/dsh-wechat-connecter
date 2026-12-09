@@ -61,6 +61,9 @@ const CSS = `
 .wc-setting-disabled .wc-setting-title{color:var(--dsw-alias-label-tertiary,#8a8a8a)}
 .wc-switch-disabled{cursor:not-allowed;filter:grayscale(.6)}
 .wc-key-state{margin-left:8px;font-size:11px;font-weight:400;color:var(--dsw-alias-label-tertiary,#8a8a8a);font-family:ui-monospace,Consolas,monospace}
+.wc-input-group{display:flex;align-items:center;gap:8px;width:100%}
+.wc-input-group>.wc-input{flex:1 1 auto;min-width:0}
+.wc-input-group>.wc-btn{flex:0 0 auto;white-space:nowrap}
 .wc-setting-info{display:flex;flex-direction:column;gap:2px}
 .wc-setting-title{font-size:13px;line-height:1.5}
 .wc-setting-desc{font-size:11px;color:var(--dsw-alias-label-tertiary,#8a8a8a);line-height:1.5}
@@ -563,7 +566,7 @@ export function WechatPanel(props: { api: Api }) {
         desc: voiceCred.source === "manual"
           ? "已填写 API Key，对方发的语音会识别成文字"
           : voiceCred.source === "dsh-file"
-            ? "尚未填写 API Key（检测到 DSH 可能有可复用凭据，仍建议手动填写后再开启）"
+            ? "尚未填写 API Key"
             : "必须先填写 API Key 才能开启语音识别",
         checked: Boolean(config.voiceRecognition),
         // 没填 Key 时禁止「打开」；已开启的仍允许「关闭」。
@@ -576,11 +579,9 @@ export function WechatPanel(props: { api: Api }) {
           patch({ voiceRecognition: v }).catch((err: any) => setVoiceNotice(String(err?.message ?? err ?? "开启失败")));
         },
       }),
-      !voiceCred.available
-        ? h("p", { className: config.voiceRecognition ? "wc-error" : "wc-hint" },
-            config.voiceRecognition
-              ? "语音转文字虽已开启，但还没有 API Key，识别会失败。请填写或关闭该开关。"
-              : "语音识别已锁定：请先在下方填写 API Key。")
+      // 只有「已开启但缺 Key」才需要额外警告；未开启时上面的描述已经说明原因。
+      config.voiceRecognition && !voiceCred.available
+        ? h("p", { className: "wc-error" }, "语音识别已开启但缺少 API Key，识别会失败。请填写或关闭该开关。")
         : null,
       voiceNotice
         ? h("p", { className: "wc-error" }, voiceNotice)
@@ -595,7 +596,7 @@ export function WechatPanel(props: { api: Api }) {
             { className: "wc-section" },
             h(
               "div",
-              { className: "wc-row" },
+              { className: "wc-row", style: { alignItems: "flex-start" } },
               h(
                 "div",
                 { className: "wc-field" },
@@ -620,7 +621,7 @@ export function WechatPanel(props: { api: Api }) {
                 ),
                 h(
                   "div",
-                  { className: "wc-row" },
+                  { className: "wc-input-group" },
                   h("input", {
                     className: "wc-input",
                     type: "password",
@@ -650,9 +651,9 @@ export function WechatPanel(props: { api: Api }) {
                       }, "清除")
                     : null,
                 ),
-                h("span", { className: "wc-hint" }, "密钥存放在 secrets.json（仅当前用户可读），不会写进 config.json，也不会回显明文。"),
               ),
             ),
+            h("p", { className: "wc-hint" }, "密钥存放在 secrets.json（仅当前用户可读），不会写进 config.json，也不会回显明文。"),
             h(
               "div",
               { className: "wc-row" },
