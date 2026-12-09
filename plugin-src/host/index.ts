@@ -24,7 +24,7 @@ import { activePersonaText, PERSONA_SECTION_NAME, PERSONA_SECTION_ORDER } from "
 import { humanizeReply, shouldReply } from "./reply";
 import { BridgeProcess, type InboundMessage, type LogLine } from "./bridge";
 import { checkDeps, installDeps, resolvePython, diagnosePywin32, repairPywin32, type DepsProgress } from "./deps";
-import { resolveDshCli, findReleaseAsset, downloadTgz, installTgz, currentProfile } from "./updater";
+import { resolveDshCli, findReleaseAsset, downloadTgz, installTgz, currentProfile, profileDir, repairDanglingTgzDeps } from "./updater";
 import { installMemory } from "./memory";
 import { maskSecret } from "./secrets";
 import { installMomentsTools } from "./moments-tools";
@@ -1401,6 +1401,12 @@ function apply(ctx: any, _config: unknown) {
           void (async () => {
             try {
               log("info", `[${name}] 开始更新到 ${check.latestVersion}…`);
+              // 先自愈：profile 里若有指向已删除 tgz 的悬空依赖，pnpm 会直接 ENOENT
+              // 导致任何插件都装不上。这里提前摘掉并备份。
+              const repair = repairDanglingTgzDeps(profileDir());
+              if (repair.removed.length) {
+                log("warn", `[${name}] 已清理悬空的本地依赖：${repair.removed.join(", ")}（备份 ${repair.backup}）`);
+              }
               updateProgress = { percent: 6, phase: "获取安装包信息", line: "", done: false };
               const asset = await findReleaseAsset(store.config.github.repo, `v${check.latestVersion}`);
               if (!asset) throw new Error("release 里找不到 dsh-wechat-connecter-*.tgz 安装包");
