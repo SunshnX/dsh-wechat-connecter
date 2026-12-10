@@ -344,6 +344,15 @@ export function WechatPanel(props: { api: Api }) {
     return () => cancelAnimationFrame(raf1);
   }, [logs, autoScroll]);
 
+  // 人设 / 世界书列表：hooks 必须放在任何 early return 之前，
+  // 否则 config 从 null 变成有值时 hooks 数量变化，React 会直接抛错、整块 UI 消失。
+  const refreshLore = React.useCallback(() => {
+    void api.loreList().then(setLoreList).catch(() => setLoreList(null));
+  }, [api]);
+  React.useEffect(() => {
+    if (activeTab === "persona") refreshLore();
+  }, [activeTab, refreshLore]);
+
   if (!config) return h("div", { className: "wc-root" }, h("p", { className: "wc-hint" }, "加载中…"));
 
   const run = (fn: () => Promise<any>) => {
@@ -411,13 +420,6 @@ export function WechatPanel(props: { api: Api }) {
       })
       .catch((e) => setWorkspaceNotice({ kind: "error", text: String(e?.message ?? e) }));
   };
-
-  const refreshLore = React.useCallback(() => {
-    void api.loreList().then(setLoreList).catch(() => setLoreList(null));
-  }, [api]);
-  React.useEffect(() => {
-    if (activeTab === "persona") refreshLore();
-  }, [activeTab, refreshLore]);
 
   /** 保存人设或世界书（同一个接口，按 loreKind 区分）。 */
   const saveLore = () => {
@@ -1283,7 +1285,7 @@ export function WechatPanel(props: { api: Api }) {
       }),
       h("p", { className: "wc-hint" },
         "词库文件：",
-        h("code", { className: "wc-graph-path" }, loreList?.dirs.memes ?? "memes.json"),
+        h("code", { className: "wc-graph-path" }, loreList?.dirs?.memes ?? "memes.json"),
       ),
       h("p", { className: "wc-hint" }, "键是梗名，值里写 summary（释义）/ aliases（别名）/ usage（怎么接）/ origin（出处）。词条名建议 ≥2 字，单字梗请补别名（如「典」加「典中典 / 太典了」），否则容易误中「字典」这类词。改完下一轮生效，全程不联网。"),
     ),

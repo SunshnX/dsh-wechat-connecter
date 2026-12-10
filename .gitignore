@@ -19,3 +19,6 @@ secrets.json
 # Python
 __pycache__/
 *.pyc
+
+# 本地留存的安装包（供回退用，不提交）
+artifacts/
