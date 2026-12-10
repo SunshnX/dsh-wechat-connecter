@@ -14,7 +14,7 @@
 //     "破防": { "summary": "心理防线被击穿", "origin": "游戏术语" }
 //   }
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 export interface MemeEntry {
@@ -39,11 +39,46 @@ export interface MemeBook {
 const MAX_ENTRIES = 3;
 const MAX_CHARS = 600;
 
+/**
+ * 日常口语词条不参与匹配。
+ *
+ * 梗库是从社区词库转来的，里面混着「吃什么」「为什么」这种本身是日常用语的条目
+ * （它们的梗义其实来自某个具体作品）。日常聊天里高频出现，注入只会干扰模型。
+ */
+const STOP_WORDS = new Set([
+  "吃什么", "为什么", "怎么样", "怎么弄", "是不是", "有没有", "好不好", "行不行",
+  "对不对", "要不要", "能不能", "什么时候", "在哪里", "是什么", "干嘛", "怎么办",
+  "好的", "谢谢", "对不起", "没关系", "可以", "不行", "没事", "算了",
+]);
+
+/** 把条目名/别名整理成可匹配的小写候选（≥2 字、排除停用词）。 */
+function needlesOf(entry: MemeEntry): string[] {
+  return [entry.title, ...entry.aliases]
+    .filter((w) => w && [...w].length >= 2 && !STOP_WORDS.has(w))
+    .map((w) => w.toLowerCase());
+}
+
+/**
+ * 加载结果缓存。
+ * 完整词库有 7000 条、接近 3MB，每条消息都重新读盘 + JSON.parse 会明显拖慢回复，
+ * 所以按「路径 + mtime + 大小」缓存；用户改完文件下一轮会自动失效重载。
+ */
+interface BookCacheEntry {
+  mtime: number;
+  size: number;
+  book: MemeBook;
+  /** 预小写化的小写候选词，避免每次匹配都对上千条重复 toLowerCase。 */
+  needles: Array<{ entry: MemeEntry; words: string[] }>;
+}
+const bookCache = new Map<string, BookCacheEntry>();
+
 /** 读取并规范化词库；文件不存在/损坏时返回空词库，绝不抛错。 */
 export function loadMemeBook(file: string): MemeBook {
-  const out: MemeBook = { entries: [], path: file };
   try {
-    if (!existsSync(file)) return out;
+    const st = statSync(file);
+    const hit = bookCache.get(file);
+    if (hit && hit.mtime === st.mtimeMs && hit.size === st.size) return hit.book;
+
     const raw = JSON.parse(readFileSync(file, "utf8"));
     const entries: MemeEntry[] = [];
     // 支持两种形态：{ "词": {...} } 或 [{ title, ... }]
@@ -68,11 +103,18 @@ export function loadMemeBook(file: string): MemeBook {
     } else if (raw && typeof raw === "object") {
       for (const [k, v] of Object.entries(raw)) push(k, v);
     }
-    out.entries = entries;
+
+    const book: MemeBook = { entries, path: file };
+    const needles = entries.map((entry) => ({
+      entry,
+      words: needlesOf(entry),
+    }));
+    bookCache.set(file, { mtime: st.mtimeMs, size: st.size, book, needles });
+    return book;
   } catch {
     /* 词库坏了就当没有，不影响收发消息 */
+    return { entries: [], path: file };
   }
-  return out;
 }
 
 /** 首次使用时生成一份带示例的空词库，降低上手成本。 */
@@ -99,11 +141,23 @@ export function ensureMemeBookFile(file: string): void {
 export function matchMemes(book: MemeBook, text: string): MemeEntry[] {
   const hay = String(text ?? "").toLowerCase();
   if (!hay) return [];
+
+  // 优先用加载时预小写化的索引；没有（缓存未命中路径）就现场算一遍。
+  const cached = bookCache.get(book.path);
+  const pool = cached && cached.book === book
+    ? cached.needles
+    : book.entries.map((entry) => ({
+        entry,
+        words: needlesOf(entry),
+      }));
+
   const hits: Array<{ entry: MemeEntry; len: number }> = [];
-  for (const entry of book.entries) {
-    const candidates = [entry.title, ...entry.aliases].filter((w) => w.length >= 2);
-    const hitWord = candidates.find((w) => hay.includes(w.toLowerCase()));
-    if (hitWord) hits.push({ entry, len: hitWord.length });
+  for (const { entry, words } of pool) {
+    let best = 0;
+    for (const w of words) {
+      if (w.length > best && hay.includes(w)) best = w.length;
+    }
+    if (best > 0) hits.push({ entry, len: best });
   }
   // 长词优先；同长度保持原序。
   hits.sort((a, b) => b.len - a.len);
