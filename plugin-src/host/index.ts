@@ -20,7 +20,9 @@ const require = createRequire(import.meta.url);
 const PLUGIN_VERSION: string = (require("../package.json") as { version?: string }).version ?? "0.0.0";
 import { createConfigStore, type WechatConnecterConfig } from "./config";
 import { createSessionMapStore, type SessionMapStore, type PeerType } from "./session-map";
-import { activePersonaText, PERSONA_SECTION_NAME, PERSONA_SECTION_ORDER } from "./persona";
+import { activePersonaText, PERSONA_SECTION_NAME, PERSONA_SECTION_ORDER, buildTurnLore, initLore, migrateLegacyLore, worldbookSection, loreDirs } from "./persona";
+import { deleteMarkdown, listMarkdown, markdownSize, parseWorldbook, readMarkdown, safeName, writeMarkdown } from "./worldbook";
+import { countMemes, loadMemeBook } from "./memes";
 import { humanizeReply, shouldReply } from "./reply";
 import { BridgeProcess, type InboundMessage, type LogLine } from "./bridge";
 import { checkDeps, installDeps, resolvePython, diagnosePywin32, repairPywin32, type DepsProgress } from "./deps";
@@ -173,6 +175,19 @@ function apply(ctx: any, _config: unknown) {
   const store = createConfigStore(dataDir);
   const sessionMap: SessionMapStore = createSessionMapStore(dataDir);
 
+  // 人设 / 世界书 / 梗库改为独立文件存储（personas/、worldbooks/、memes.json）。
+  // 旧版内嵌在 config.persona.cards 的正文在这里一次性迁移出去，之后清空。
+  initLore(dataDir);
+  try {
+    const migrated = migrateLegacyLore(store.config);
+    if (migrated > 0) {
+      store.patch({ persona: { ...store.config.persona, cards: {} } } as any);
+      logger.info(`[${name}] 已把人设从 config.json 迁移为 ${migrated} 个 .md 文件`);
+    }
+  } catch (error) {
+    logger.warn(`[${name}] 人设文件迁移失败: ${String(error)}`);
+  }
+
   // 记忆作用域：AsyncLocalStorage 在 agent.followup 的异步链里传播当前 peer，
   // 让记忆工具的读写按微信对端隔离（私聊/群各自独立记忆，global 兜底）。
   const peerScope = new AsyncLocalStorage<string>();
@@ -242,30 +257,39 @@ function apply(ctx: any, _config: unknown) {
   // 人设注入是第一优先级：在任何其他逻辑之前执行，且完全异常隔离——
   // 即便人设解析/注册出错，也只告警，绝不抛错拖垮 agent 的创建/恢复。
   const setup = (agentCtx: any) => {
+    // 这个回调只在 agent 创建/恢复时跑一次，任何异常都不能影响 agent 本身。
+    const sp = agentCtx?.systemPrompt ?? agentCtx?.get?.("systemPrompt");
+    if (!sp || typeof sp.section !== "function") {
+      logger.warn(`[${name}] systemPrompt 服务不可用，跳过人设/世界书注入`);
+      return;
+    }
+
+    // -- 人设：占用 DSH 的人设专用槽位（deployment:persona-prefix, order=0）--
     try {
       const text = activePersonaText(store.config);
-      if (!text) return;
-      const sp = agentCtx?.systemPrompt ?? agentCtx?.get?.("systemPrompt");
-      if (!sp || typeof sp.section !== "function") {
-        logger.warn(`[${name}] systemPrompt 服务不可用，跳过人设注入`);
-        return;
-      }
-      // 第一优先级：占用 DSH 的人设专用槽位（deployment:persona-prefix, order=0），
-      // 让人设排在系统提示词最顶端。若该槽位已被部署人设占用导致重名冲突，
-      // 回退到独立名字，仍以最小 order 保证尽量靠前。
-      try {
-        sp.section({ name: PERSONA_SECTION_NAME, order: PERSONA_SECTION_ORDER, text, interpolate: false });
-      } catch (prefixError) {
-        logger.warn(`[${name}] 人设专用槽位注册失败，回退独立槽位: ${String(prefixError)}`);
+      if (text) {
         try {
-          sp.section({ name: "wechat-persona", order: 1, text, interpolate: false });
-        } catch (fallbackError) {
-          logger.warn(`[${name}] 人设回退槽位也失败: ${String(fallbackError)}`);
+          sp.section({ name: PERSONA_SECTION_NAME, order: PERSONA_SECTION_ORDER, text, interpolate: false });
+        } catch (prefixError) {
+          // 槽位可能已被部署人设占用，回退到独立名字，仍尽量靠前。
+          logger.warn(`[${name}] 人设专用槽位注册失败，回退独立槽位: ${String(prefixError)}`);
+          try {
+            sp.section({ name: "wechat-persona", order: 1, text, interpolate: false });
+          } catch (fallbackError) {
+            logger.warn(`[${name}] 人设回退槽位也失败: ${String(fallbackError)}`);
+          }
         }
       }
     } catch (error) {
-      // 人设相关任何异常都不影响 agent 创建/恢复与其他功能。
       logger.warn(`[${name}] 人设注入异常（已隔离）: ${String(error)}`);
+    }
+
+    // -- 世界书：只注入「无关键词」的常驻条目；关键词条目在每轮消息里按需拼接 --
+    try {
+      const wb = worldbookSection(store.config);
+      if (wb) sp.section(wb);
+    } catch (error) {
+      logger.warn(`[${name}] 世界书注入异常（已隔离）: ${String(error)}`);
     }
   };
 
@@ -385,6 +409,23 @@ function apply(ctx: any, _config: unknown) {
     sessionMap.set(peer, { sessionId, peerType, displayName, lastSeen: Date.now() });
     handles.set(peer, handle);
     return handle.agent;
+  }
+
+  /**
+   * 模型表示「这轮不发言」的各种写法。
+   *
+   * 之前只匹配半角 `(跳过)`，但模型实际输出的常是全角 `（跳过）`，
+   * 于是标记本身被当成正文发到了微信。这里先去掉所有括号/标点/空白再比对，
+   * 全角半角、加不加括号、带不带句号都能认出来。
+   */
+  function isSkipReply(text: string): boolean {
+    const t = String(text ?? "").trim();
+    if (!t) return false;
+    const bare = t.replace(/[（）()\[\]【】{}<>《》"'“”‘’\s。．.!！?？,，;；:：~～—\-]/g, "");
+    if (/^(跳过|跳過|略过|略過|暂不|暫不|暂不打扰|不打扰|不发言|沉默|不用了|先不说)$/.test(bare)) return true;
+    // 「跳过」出现在很短的一句话里（如「这轮跳过吧」）也算跳过。
+    if (bare.length <= 6 && /(跳过|跳过这轮|略过)/.test(bare)) return true;
+    return false;
   }
 
   /**
@@ -551,7 +592,7 @@ function apply(ctx: any, _config: unknown) {
         log("warn", `主动搭话 ${peer}：取到了新 assistant 消息但正文为空`);
         return;
       }
-      if (/\(跳过\)|\(暂不|\(不打扰|\(沉默/.test(replyText)) {
+      if (isSkipReply(replyText)) {
         log("info", `主动搭话 ${peer}：模型选择跳过（${truncate(replyText, 40)}）`);
         return;
       }
@@ -850,7 +891,11 @@ function apply(ctx: any, _config: unknown) {
       // 自动把会话改名为「微信 · 对端名字」（对齐 dsh-im 的渠道标题前缀）。
       applySessionTitle(agent, peer, peerType, msg.displayName);
 
-      const inboundText = msg.prebuilt ?? buildInboundText(peerType, msg);
+      const baseText = msg.prebuilt ?? buildInboundText(peerType, msg);
+      // 预查注入（对齐 memewiki）：命中世界书关键词或梗库时，把解释拼到本轮消息后面。
+      // 只在命中时产生内容，平时零开销，也不会污染系统提示词。
+      const turnLore = buildTurnLore(store.config, baseText);
+      const inboundText = turnLore ? `${baseText}\n\n${turnLore}` : baseText;
       const before = assistantCount(agent);
       agent.followup({
         id: randomUUID(),
@@ -1022,14 +1067,14 @@ function apply(ctx: any, _config: unknown) {
     const peerType: PeerType = msg.peerType === "group" ? "group" : "contact";
     const peer = msg.username;
 
-    // /updata（兼容 /update）指令：原样投给 DSH 并触发立即更新。
+    // /update（兼容旧写法 /updata）指令：只执行更新，不投给模型。
     // 必须在合并缓冲和 shouldReply 之前拦截，否则会被加上时间戳、被连发合并、
     // 或被「未满足回复规则」直接丢掉。
     // 群聊要求 @ 机器人或带 botName，避免群里任何人一句话就把插件更新了。
     const rawCommand = String(msg.content ?? "").trim();
-    // 容忍「@机器人 /updata」这种带 @ 前缀的写法。
+    // 容忍「@机器人 /update」这种带 @ 前缀的写法。
     const asCommand = rawCommand.replace(/^@\S+\s+/, "").trim();
-    if (/^\/(updata|update)\s*$/i.test(asCommand)) {
+    if (/^\/(update|updata)\s*$/i.test(asCommand)) {
       const allowed = peerType === "contact"
         || Boolean(msg.isAt)
         || Boolean(store.config.botName && rawCommand.includes(store.config.botName));
@@ -1309,23 +1354,11 @@ function apply(ctx: any, _config: unknown) {
   }
 
   /**
-   * 微信 /updata 指令：原样投给 DSH（不加时间戳、不参与合并），再触发立即更新。
+   * 微信 /update 指令：只执行更新，**不投递给模型**（不产生对话轮次、不烧 token）。
    * 更新完成后把结果发回微信（DSH 只是换了磁盘文件，进程不重启，所以能发出去）。
    */
   async function handleUpdateCommand(peer: string, peerType: PeerType, msg: InboundMessage, command: string) {
-    log("info", `收到更新指令（${peer}）：${command}`);
-    // 原样投递：让会话里留下这条指令，且不带任何前缀修饰。
-    try {
-      const agent = await getOrCreateAgent(peer, peerType, msg.displayName);
-      agent.followup({
-        id: randomUUID(),
-        role: "user",
-        content: [{ type: "text", text: command }],
-        source: { kind: "user" },
-      });
-    } catch (error) {
-      logger.warn(`[${name}] 更新指令投递 DSH 失败: ${String(error)}`);
-    }
+    log("info", `收到更新指令（${peer}）：${command}（直接执行，不经过模型）`);
     const started = await startUpdate();
     try {
       await sendBubbles(peer, started.message, "", "更新");
@@ -1566,28 +1599,124 @@ function apply(ctx: any, _config: unknown) {
             },
           };
         }
+        // -- 人设 / 世界书 / 梗库（全部走独立文件，config.json 只存 active 名字）--
+        case "lore.list": {
+          const dirs = loreDirs();
+          const preview = (text: string) => {
+            for (const line of String(text ?? "").split(/\r?\n/)) {
+              const t = line.replace(/^#+\s*/, "").trim();
+              if (t) return t.slice(0, 60);
+            }
+            return "";
+          };
+          const personas = listMarkdown(dirs.personas).map((n) => ({
+            name: n,
+            preview: preview(readMarkdown(dirs.personas, n)),
+            size: markdownSize(dirs.personas, n),
+            active: n === store.config.persona.active,
+          }));
+          const worldbooks = listMarkdown(dirs.worldbooks).map((n) => {
+            const text = readMarkdown(dirs.worldbooks, n);
+            const entries = parseWorldbook(text);
+            return {
+              name: n,
+              preview: preview(text),
+              entries: entries.length,
+              keys: entries.reduce((acc, e) => acc + e.keys.length, 0),
+              size: markdownSize(dirs.worldbooks, n),
+              active: n === (store.config.worldbook?.active ?? ""),
+            };
+          });
+          const memes = loadMemeBook(dirs.memes);
+          return {
+            ok: true,
+            value: {
+              personas,
+              worldbooks,
+              activePersona: store.config.persona.active,
+              activeWorldbook: store.config.worldbook?.active ?? "",
+              memesEnabled: store.config.memes?.enabled !== false,
+              memesCount: countMemes(memes),
+              dirs,
+            },
+          };
+        }
+        case "lore.read": {
+          const kind = String(payload?.kind ?? "persona");
+          const name = safeName(String(payload?.name ?? ""));
+          if (!name) return fail("bad-request", "名字不能为空。");
+          const dirs = loreDirs();
+          const dir = kind === "worldbook" ? dirs.worldbooks : dirs.personas;
+          return { ok: true, value: { name, content: readMarkdown(dir, name) } };
+        }
+        case "lore.save": {
+          const kind = String(payload?.kind ?? "persona");
+          const name = safeName(String(payload?.name ?? ""));
+          const content = String(payload?.content ?? "");
+          if (!name) return fail("bad-request", "名字不能为空。");
+          if (!content.trim()) return fail("bad-request", "内容不能为空。");
+          const dirs = loreDirs();
+          const dir = kind === "worldbook" ? dirs.worldbooks : dirs.personas;
+          try {
+            writeMarkdown(dir, name, content);
+          } catch (error) {
+            return fail("lore-write-failed", `写入失败：${String(error)}`);
+          }
+          log("info", `已保存${kind === "worldbook" ? "世界书" : "人设"}「${name}」（${content.length} 字符）`);
+          return { ok: true, value: { name, content } };
+        }
+        case "lore.delete": {
+          const kind = String(payload?.kind ?? "persona");
+          const name = safeName(String(payload?.name ?? ""));
+          if (!name) return fail("bad-request", "名字不能为空。");
+          const dirs = loreDirs();
+          const dir = kind === "worldbook" ? dirs.worldbooks : dirs.personas;
+          try {
+            deleteMarkdown(dir, name);
+          } catch (error) {
+            return fail("lore-delete-failed", `删除失败：${String(error)}`);
+          }
+          // 删掉的正好是当前启用项 → 清空 active，避免指向不存在的文件。
+          if (kind === "worldbook") {
+            if ((store.config.worldbook?.active ?? "") === name) {
+              store.patch({ worldbook: { ...store.config.worldbook, active: "" } } as any);
+            }
+          } else if (store.config.persona.active === name) {
+            store.patch({ persona: { ...store.config.persona, active: "" } } as any);
+          }
+          log("info", `已删除${kind === "worldbook" ? "世界书" : "人设"}「${name}」`);
+          return { ok: true, value: { name } };
+        }
+        case "lore.setActive": {
+          const kind = String(payload?.kind ?? "persona");
+          const name = safeName(String(payload?.name ?? ""));
+          if (kind === "worldbook") {
+            const next = store.patch({ worldbook: { ...store.config.worldbook, active: name } } as any);
+            return { ok: true, value: { active: (next as any).worldbook?.active ?? "" } };
+          }
+          const next = store.patch({ persona: { ...store.config.persona, active: name } } as any);
+          return { ok: true, value: { active: next.persona?.active ?? "" } };
+        }
+        // 兼容旧前端：persona.save / delete / setActive 转成 lore.*
         case "persona.save": {
-          const cardName = String(payload?.name ?? "").trim();
+          const cardName = safeName(String(payload?.name ?? "").trim());
           const content = String(payload?.content ?? "");
           if (!cardName) return fail("bad-request", "人设名不能为空。");
-          const cards = { ...store.config.persona.cards, [cardName]: content };
-          const persona = { ...store.config.persona, cards };
-          const next = store.patch({ persona });
-          return { ok: true, value: next.persona };
+          if (!content.trim()) return fail("bad-request", "人设内容不能为空。");
+          writeMarkdown(loreDirs().personas, cardName, content);
+          return { ok: true, value: store.config.persona };
         }
         case "persona.delete": {
-          const cardName = String(payload?.name ?? "");
-          const cards = { ...store.config.persona.cards };
-          delete cards[cardName];
-          const persona = { ...store.config.persona, cards };
-          if (persona.active === cardName) persona.active = "";
-          const next = store.patch({ persona });
-          return { ok: true, value: next.persona };
+          const cardName = safeName(String(payload?.name ?? ""));
+          deleteMarkdown(loreDirs().personas, cardName);
+          if (store.config.persona.active === cardName) {
+            store.patch({ persona: { ...store.config.persona, active: "" } } as any);
+          }
+          return { ok: true, value: store.config.persona };
         }
         case "persona.setActive": {
-          const cardName = String(payload?.name ?? "");
-          const persona = { ...store.config.persona, active: cardName };
-          const next = store.patch({ persona });
+          const cardName = safeName(String(payload?.name ?? ""));
+          const next = store.patch({ persona: { ...store.config.persona, active: cardName } } as any);
           return { ok: true, value: next.persona };
         }
         case "sessions.list": {

@@ -1,7 +1,7 @@
 // Browser half — combined management page (bridge + persona + model).
 
 import * as React from "react";
-import { Api, type Config, type LogLine, type ModelListResult, type SessionBinding, type WorkspaceInfo, type GraphNode, type GraphEdge } from "./api";
+import { Api, type Config, type LogLine, type ModelListResult, type SessionBinding, type WorkspaceInfo, type GraphNode, type GraphEdge, type LoreList } from "./api";
 import { MemoryGraph3D } from "./graph3d";
 
 const h = React.createElement;
@@ -128,6 +128,7 @@ const CSS = `
 .wc-persona-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}
 .wc-persona-title{display:flex;align-items:center;gap:8px}
 .wc-persona-name{font-weight:600;font-size:13px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wc-divider{height:1px;background:var(--dsw-alias-border-l2,rgba(255,255,255,.1));margin:6px 0}
 .wc-persona-preview{font-size:11px;color:var(--dsw-alias-label-tertiary,#8a8a8a);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wc-persona-actions{display:flex;align-items:center;gap:4px;flex-shrink:0}
 
@@ -255,6 +256,9 @@ export function WechatPanel(props: { api: Api }) {
   const [personaNotice, setPersonaNotice] = React.useState<string | null>(null);
   const [personaError, setPersonaError] = React.useState<string | null>(null);
   const personaFileRef = React.useRef<HTMLInputElement | null>(null);
+  // 人设 / 世界书（独立文件）与梗库状态
+  const [loreKind, setLoreKind] = React.useState<"persona" | "worldbook">("persona");
+  const [loreList, setLoreList] = React.useState<LoreList | null>(null);
 
   const refreshStatus = React.useCallback(async () => {
     try {
@@ -408,25 +412,39 @@ export function WechatPanel(props: { api: Api }) {
       .catch((e) => setWorkspaceNotice({ kind: "error", text: String(e?.message ?? e) }));
   };
 
-  const savePersona = () => {
+  const refreshLore = React.useCallback(() => {
+    void api.loreList().then(setLoreList).catch(() => setLoreList(null));
+  }, [api]);
+  React.useEffect(() => {
+    if (activeTab === "persona") refreshLore();
+  }, [activeTab, refreshLore]);
+
+  /** 保存人设或世界书（同一个接口，按 loreKind 区分）。 */
+  const saveLore = () => {
     const trimmed = personaName.trim();
-    if (!trimmed) return setPersonaError("人设名不能为空");
-    if (!personaContent.trim()) return setPersonaError("人设内容不能为空");
+    if (!trimmed) return setPersonaError("名字不能为空");
+    if (!personaContent.trim()) return setPersonaError("内容不能为空");
     setPersonaError(null);
-    api.savePersona(trimmed, personaContent).then(() => {
-      setPersonaNotice(`已保存「${trimmed}」`);
-      setPersonaName("");
-      setPersonaContent("");
-      setEditing(null);
-      void refreshStatus();
-    });
+    api.loreSave(loreKind, trimmed, personaContent)
+      .then(() => {
+        setPersonaNotice(`已保存「${trimmed}」到 ${loreKind === "persona" ? "personas" : "worldbooks"}/`);
+        setPersonaName("");
+        setPersonaContent("");
+        setEditing(null);
+        refreshLore();
+      })
+      .catch((err: any) => setPersonaError(String(err?.message ?? err ?? "保存失败")));
   };
 
+  /** 把某个文件载入编辑区。 */
   const startEdit = (n: string) => {
     setEditing(n);
     setPersonaName(n);
-    setPersonaContent(cards[n] ?? "");
     setPersonaNotice(null);
+    setPersonaError(null);
+    api.loreRead(loreKind, n)
+      .then((r) => setPersonaContent(r.content ?? ""))
+      .catch(() => setPersonaContent(""));
   };
 
   const tabs = [
@@ -1102,25 +1120,54 @@ export function WechatPanel(props: { api: Api }) {
     activeTab === "persona" && h(
       "div",
       { className: "wc-card" },
-      h("div", { className: "wc-card-title" }, "人设管理"),
-      h("p", { className: "wc-hint" }, "人设卡内容会作为系统提示词注入到微信对端对应的 DSH 会话。切换人设后对新会话生效；已有会话在重启后生效。"),
+      h("div", { className: "wc-card-title" },
+        loreKind === "persona" ? "人设管理" : "世界书管理",
+        h("div", { className: "wc-seg", style: { marginLeft: "auto" } },
+          [["persona", "人设"], ["worldbook", "世界书"]].map(([k, label]) =>
+            h("button", {
+              key: k,
+              type: "button",
+              className: `wc-seg-item${loreKind === k ? " wc-seg-active" : ""}`,
+              onClick: () => { setLoreKind(k as any); setEditing(null); setPersonaName(""); setPersonaContent(""); },
+            }, label),
+          ),
+        ),
+      ),
+      h("p", { className: "wc-hint" },
+        loreKind === "persona"
+          ? "人设作为系统提示词注入微信会话（最高优先级）。正文存为独立的 .md 文件，可直接编辑、备份、分享。切换后对新会话生效，已有会话重启后生效。"
+          : "世界书是世界观 / 地名 / 人物关系的设定集，按关键词触发注入。写法：每个 # 标题开一个条目，标题下写「关键词: 星海, 学院」；不写关键词的条目每轮常驻。",
+      ),
       h(
         "div",
         { className: "wc-field" },
-        h("span", { className: "wc-label" }, editing ? `编辑人设「${editing}」— 名称` : "新建人设 — 名称"),
-        h("input", { className: "wc-input", value: personaName, placeholder: "小鲸", onChange: (e: any) => setPersonaName(e.target.value) }),
+        h("span", { className: "wc-label" },
+          editing
+            ? `编辑${loreKind === "persona" ? "人设" : "世界书"}「${editing}」— 名称`
+            : `新建${loreKind === "persona" ? "人设" : "世界书"} — 名称`,
+        ),
+        h("input", {
+          className: "wc-input",
+          value: personaName,
+          placeholder: loreKind === "persona" ? "小鲸" : "星海学院",
+          onChange: (e: any) => setPersonaName(e.target.value),
+        }),
       ),
       h(
         "div",
         { className: "wc-field" },
         h("span", { className: "wc-label" }, "内容（Markdown）"),
-        h("textarea", { className: "wc-textarea", value: personaContent, onChange: (e: any) => setPersonaContent(e.target.value) }),
+        h("textarea", {
+          className: "wc-textarea",
+          style: { minHeight: loreKind === "worldbook" ? 180 : 240 },
+          value: personaContent,
+          onChange: (e: any) => setPersonaContent(e.target.value),
+        }),
       ),
       h(
         "div",
         { className: "wc-actions" },
-        h("button", { className: "wc-btn wc-btn-primary", onClick: savePersona }, "保存人设"),
-        // 直接导入本地 .md：读成文本填入编辑区，文件名（去扩展名）作为人设名。
+        h("button", { className: "wc-btn wc-btn-primary", onClick: saveLore }, `保存${loreKind === "persona" ? "人设" : "世界书"}`),
         h("button", { className: "wc-btn", onClick: () => personaFileRef.current?.click() }, "导入 .md"),
         h("input", {
           ref: personaFileRef,
@@ -1129,19 +1176,18 @@ export function WechatPanel(props: { api: Api }) {
           style: { display: "none" },
           onChange: (e: any) => {
             const file: File | undefined = e.target.files?.[0];
-            e.target.value = "";  // 允许重复选同一个文件
+            e.target.value = "";
             if (!file) return;
             const reader = new FileReader();
             reader.onload = () => {
               const text = String(reader.result ?? "");
               if (!text.trim()) { setPersonaError("文件是空的"); return; }
               setPersonaContent(text);
-              // 名称：优先取正文首个 # 标题，其次文件名；都不覆盖用户已输入的名字。
               const heading = text.match(/^#\s+(.+)$/m)?.[1]?.trim();
               const base = file.name.replace(/\.(md|markdown|txt)$/i, "");
               if (!personaName.trim()) setPersonaName((heading || base).slice(0, 40));
               setPersonaError(null);
-              setPersonaNotice(`已导入 ${file.name}（${text.length} 字符），确认无误后点「保存人设」`);
+              setPersonaNotice(`已导入 ${file.name}（${text.length} 字符），确认无误后点「保存」`);
             };
             reader.onerror = () => setPersonaError("读取文件失败");
             reader.readAsText(file, "utf-8");
@@ -1153,41 +1199,94 @@ export function WechatPanel(props: { api: Api }) {
         personaNotice ? h("span", { className: "wc-success" }, personaNotice) : null,
         personaError ? h("span", { className: "wc-error" }, personaError) : null,
       ),
-      cardNames.length === 0
-        ? h("p", { className: "wc-hint" }, "还没有人设卡，先在上面新建一个。")
+      loreKind === "persona"
+        ? h(
+            "div",
+            { className: "wc-sessions" },
+            (loreList?.personas ?? []).length === 0
+              ? h("p", { className: "wc-hint" }, "还没有人设文件，先在上面新建一个或导入 .md。")
+              : (loreList?.personas ?? []).map((item) =>
+                  h(
+                    "div",
+                    { className: "wc-persona-card", key: item.name },
+                    h(
+                      "div",
+                      { className: "wc-persona-main" },
+                      h(
+                        "div",
+                        { className: "wc-persona-title" },
+                        h("span", { className: "wc-persona-name" }, item.name),
+                        item.active ? h("span", { className: "wc-badge wc-badge-running" }, "当前") : null,
+                        h("span", { className: "wc-key-state" }, `${(item.size / 1024).toFixed(1)} KB`),
+                      ),
+                      h("div", { className: "wc-persona-preview" }, item.preview || "（空）"),
+                    ),
+                    h(
+                      "div",
+                      { className: "wc-persona-actions" },
+                      item.active
+                        ? h("button", { className: "wc-btn", onClick: () => api.loreSetActive("persona", "").then(refreshLore) }, "停用")
+                        : h("button", { className: "wc-btn", onClick: () => api.loreSetActive("persona", item.name).then(refreshLore) }, "启用"),
+                      h("button", { className: "wc-btn", onClick: () => startEdit(item.name) }, "编辑"),
+                      h("button", {
+                        className: "wc-btn wc-btn-danger",
+                        onClick: () => { if (window.confirm(`删除人设「${item.name}」？`)) void api.loreDelete("persona", item.name).then(refreshLore); },
+                      }, "删除"),
+                    ),
+                  ),
+                ),
+          )
         : h(
             "div",
             { className: "wc-sessions" },
-            cardNames.map((n) =>
-              h(
-                "div",
-                { className: "wc-persona-card", key: n },
-                h(
-                  "div",
-                  { className: "wc-persona-main" },
+            (loreList?.worldbooks ?? []).length === 0
+              ? h("p", { className: "wc-hint" }, "还没有世界书。新建一个，用 # 分条目、关键词: 声明触发词。")
+              : (loreList?.worldbooks ?? []).map((item) =>
                   h(
                     "div",
-                    { className: "wc-persona-title" },
-                    h("span", { className: "wc-persona-name" }, n),
-                    persona.active === n ? h("span", { className: "wc-badge wc-badge-running" }, "当前") : null,
+                    { className: "wc-persona-card", key: item.name },
+                    h(
+                      "div",
+                      { className: "wc-persona-main" },
+                      h(
+                        "div",
+                        { className: "wc-persona-title" },
+                        h("span", { className: "wc-persona-name" }, item.name),
+                        item.active ? h("span", { className: "wc-badge wc-badge-running" }, "当前") : null,
+                        h("span", { className: "wc-key-state" }, `${item.entries ?? 0} 条目 · ${item.keys ?? 0} 关键词`),
+                      ),
+                      h("div", { className: "wc-persona-preview" }, item.preview || "（空）"),
+                    ),
+                    h(
+                      "div",
+                      { className: "wc-persona-actions" },
+                      item.active
+                        ? h("button", { className: "wc-btn", onClick: () => api.loreSetActive("worldbook", "").then(refreshLore) }, "停用")
+                        : h("button", { className: "wc-btn", onClick: () => api.loreSetActive("worldbook", item.name).then(refreshLore) }, "启用"),
+                      h("button", { className: "wc-btn", onClick: () => startEdit(item.name) }, "编辑"),
+                      h("button", {
+                        className: "wc-btn wc-btn-danger",
+                        onClick: () => { if (window.confirm(`删除世界书「${item.name}」？`)) void api.loreDelete("worldbook", item.name).then(refreshLore); },
+                      }, "删除"),
+                    ),
                   ),
-                  h("div", { className: "wc-persona-preview" }, firstLine(cards[n])),
                 ),
-                h(
-                  "div",
-                  { className: "wc-persona-actions" },
-                  persona.active === n
-                    ? null
-                    : h("button", { className: "wc-btn", onClick: () => api.setActivePersona(n).then(refreshStatus) }, "启用"),
-                  h("button", { className: "wc-btn", onClick: () => startEdit(n) }, "编辑"),
-                  h("button", { className: "wc-btn wc-btn-danger", onClick: () => { if (window.confirm(`删除人设「${n}」？`)) api.deletePersona(n).then(refreshStatus); } }, "删除"),
-                ),
-              ),
-            ),
           ),
+      h("div", { className: "wc-divider" }),
+      h(SettingRow, {
+        title: "自动懂梗",
+        desc: loreList
+          ? `收到消息时先查本地词库，命中的梗把解释拼进本轮上下文，模型无需主动提问（当前 ${loreList.memesCount} 条）`
+          : "收到消息时先查本地词库，命中的梗自动注入上下文",
+        checked: config.memes?.enabled !== false,
+        onChange: (v) => patch({ memes: { ...config.memes, enabled: v } } as any),
+      }),
+      h("p", { className: "wc-hint" },
+        "词库文件：",
+        h("code", { className: "wc-graph-path" }, loreList?.dirs.memes ?? "memes.json"),
+      ),
+      h("p", { className: "wc-hint" }, "键是梗名，值里写 summary（释义）/ aliases（别名）/ usage（怎么接）/ origin（出处）。词条名建议 ≥2 字，单字梗请补别名（如「典」加「典中典 / 太典了」），否则容易误中「字典」这类词。改完下一轮生效，全程不联网。"),
     ),
-
-    // -- 实时日志（bridge tab）--
     activeTab === "bridge" && h(
       "div",
       { className: "wc-card" },

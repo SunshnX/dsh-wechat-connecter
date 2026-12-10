@@ -2,6 +2,29 @@
 
 export const RPC_ENDPOINT = "dsh-wechat-connecter/management";
 
+/** 人设 / 世界书共用一套文件接口。 */
+export type LoreKind = "persona" | "worldbook";
+
+export interface LoreItem {
+  name: string;
+  preview: string;
+  size: number;
+  active: boolean;
+  /** 仅世界书：条目数与关键词总数。 */
+  entries?: number;
+  keys?: number;
+}
+
+export interface LoreList {
+  personas: LoreItem[];
+  worldbooks: LoreItem[];
+  activePersona: string;
+  activeWorldbook: string;
+  memesEnabled: boolean;
+  memesCount: number;
+  dirs: { personas: string; worldbooks: string; memes: string };
+}
+
 export interface RpcConnection {
   rpc: {
     call(scope: string, endpoint: string, payload: unknown, signal?: AbortSignal): Promise<any>;
@@ -98,7 +121,15 @@ export interface Config {
   };
   persona: {
     active: string;
+    /** 旧版内嵌正文，迁移后为空；正文现在存在 personas/<名字>.md。 */
     cards: Record<string, string>;
+  };
+  worldbook: {
+    active: string;
+    maxChars: number;
+  };
+  memes: {
+    enabled: boolean;
   };
   github: {
     repo: string;
@@ -250,6 +281,23 @@ export class Api {
   }
   savePersona(name: string, content: string): Promise<Config["persona"]> {
     return this.call("persona.save", { name, content });
+  }
+
+  // -- 人设 / 世界书 / 梗库（独立文件）--
+  loreList(): Promise<LoreList> {
+    return this.call("lore.list");
+  }
+  loreRead(kind: LoreKind, name: string): Promise<{ name: string; content: string }> {
+    return this.call("lore.read", { kind, name });
+  }
+  loreSave(kind: LoreKind, name: string, content: string): Promise<{ name: string; content: string }> {
+    return this.call("lore.save", { kind, name, content });
+  }
+  loreDelete(kind: LoreKind, name: string): Promise<{ name: string }> {
+    return this.call("lore.delete", { kind, name });
+  }
+  loreSetActive(kind: LoreKind, name: string): Promise<{ active: string }> {
+    return this.call("lore.setActive", { kind, name });
   }
   deletePersona(name: string): Promise<Config["persona"]> {
     return this.call("persona.delete", { name });

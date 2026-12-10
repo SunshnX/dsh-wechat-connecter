@@ -53,10 +53,22 @@ export interface HumanizeConfig {
 }
 
 export interface PersonaConfig {
-  /** 当前启用的人设卡名；空 = 不注入。 */
+  /** 当前启用的人设卡名；空 = 不注入。正文已迁到 personas/<名字>.md。 */
   active: string;
-  /** 人设卡：name -> markdown。 */
+  /** 旧版内嵌的人设正文；仅用于一次性迁移到文件，新代码不再写入。 */
   cards: Record<string, string>;
+}
+
+export interface WorldbookConfig {
+  /** 当前启用的世界书文件名（worldbooks/<名字>.md）；空 = 不注入。 */
+  active: string;
+  /** 常驻条目 + 命中条目的注入字面上限。 */
+  maxChars: number;
+}
+
+export interface MemesConfig {
+  /** 是否在收到消息时自动查梗并注入（关闭后完全不读词库）。 */
+  enabled: boolean;
 }
 
 export interface GithubConfig {
@@ -170,6 +182,10 @@ export interface WechatConnecterConfig {
   care: CareConfig;
   /** 朋友圈功能。 */
   moments: MomentsConfig;
+  /** 世界书（设定集）。 */
+  worldbook: WorldbookConfig;
+  /** 梗库（自动查梗注入）。 */
+  memes: MemesConfig;
   private: PrivateChatConfig;
   group: GroupChatConfig;
   humanize: HumanizeConfig;
@@ -249,6 +265,8 @@ export function defaultConfig(): WechatConnecterConfig {
         小鲸: DEFAULT_PERSONA_CARD,
       },
     },
+    worldbook: { active: "", maxChars: 1500 },
+    memes: { enabled: true },
     github: {
       repo: "SunshnX/dsh-wechat-connecter",
       checkUpdate: false,
@@ -273,6 +291,8 @@ export function normalizeConfig(input: unknown): WechatConnecterConfig {
     care: { ...base.care, ...(isObj(u.care) ? u.care : {}) },
     moments: { ...base.moments, ...(isObj(u.moments) ? u.moments : {}) },
     persona: { ...base.persona, ...(isObj(u.persona) ? u.persona : {}) },
+    worldbook: { ...base.worldbook, ...(isObj(u.worldbook) ? u.worldbook : {}) },
+    memes: { ...base.memes, ...(isObj(u.memes) ? u.memes : {}) },
     github: { ...base.github, ...(isObj(u.github) ? u.github : {}) },
   } as WechatConnecterConfig;
   // 迁移：旧版本默认 enabled=false 又没有开关 UI，用户配置里留着的 false
