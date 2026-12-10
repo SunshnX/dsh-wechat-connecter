@@ -218,8 +218,17 @@ function apply(ctx: any, _config: unknown) {
   let careLastSentTs = 0;
   let careSentDay = "";
   let careSentToday = 0;
+  /** 上一次「未触发」的原因，只在变化时写日志，避免轮询刷屏。 */
+  let careLastReason = "";
 
   const log = (level: LogLine["level"], text: string) => bridge.log(level, text);
+  /** 诊断日志去重：同一个 key 只打一次，避免轮询/高频事件把面板刷爆。 */
+  const diagSeen = new Set<string>();
+  function diagOnce(key: string, level: LogLine["level"], text: string) {
+    if (diagSeen.has(key)) return;
+    diagSeen.add(key);
+    log(level, text);
+  }
   const truncate = (text: string, max = 120) => (text.length > max ? `${text.slice(0, max)}…` : text);
 
   // 朋友圈工具（模型自主决定读/点赞/评论）。
@@ -378,35 +387,55 @@ function apply(ctx: any, _config: unknown) {
     return handle.agent;
   }
 
-  function extractLastAssistantText(agent: any): string {
+  /**
+   * 收集会话里的 assistant 文本。
+   * 主路径用 session.deriveMessages()；如果该 API 在新版 DSH 里不可用/返回空，
+   * 退回用 snapshotEvents() 从事件流里 fold —— 否则会误判成「模型没回复」而静默不发。
+   */
+  function assistantTexts(agent: any): string[] {
+    const pickText = (content: any[]): string =>
+      (content ?? [])
+        .filter((b: any) => b?.type === "text")
+        .map((b: any) => b.text)
+        .join("\n")
+        .trim();
+
     try {
-      const messages = agent.session.deriveMessages?.() ?? [];
-      for (let i = messages.length - 1; i >= 0; i--) {
-        const m = messages[i];
-        if (m?.role === "assistant") {
-          const text = (m.content ?? [])
-            .filter((b: any) => b?.type === "text")
-            .map((b: any) => b.text)
-            .join("\n")
-            .trim();
-          if (text) return text;
+      const messages = agent?.session?.deriveMessages?.() ?? [];
+      if (Array.isArray(messages) && messages.length) {
+        const out: string[] = [];
+        for (const m of messages) {
+          if (m?.role !== "assistant") continue;
+          const text = pickText(m.content);
+          if (text) out.push(text);
         }
+        if (out.length) return out;
       }
-    } catch (error) {
-      logger.warn(`[${name}] extract reply failed: ${String(error)}`);
+    } catch {
+      /* 主路径不可用，走兜底 */
     }
-    return "";
+
+    try {
+      const events = agent?.session?.snapshotEvents?.() ?? [];
+      const out: string[] = [];
+      for (const e of events) {
+        if (e?.type !== "assistant/message") continue;
+        const text = pickText(e?.data?.message?.content);
+        if (text) out.push(text);
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  function extractLastAssistantText(agent: any): string {
+    const all = assistantTexts(agent);
+    return all[all.length - 1] ?? "";
   }
 
   function assistantCount(agent: any): number {
-    try {
-      const messages = agent.session.deriveMessages?.() ?? [];
-      let n = 0;
-      for (const m of messages) if (m?.role === "assistant") n += 1;
-      return n;
-    } catch {
-      return 0;
-    }
+    return assistantTexts(agent).length;
   }
 
   function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
@@ -430,6 +459,10 @@ function apply(ctx: any, _config: unknown) {
   /** 把一条回复按人设规则拆气泡、加打字延迟、逐条发送（微信消息与定时投递共用）。 */
   async function sendBubbles(peer: string, replyText: string, inboundText: string, tag = "回复") {
     const bubbles = humanizeReply(store.config, replyText, inboundText);
+    if (bubbles.length === 0) {
+      log("warn", `${tag} ${peer}：拟人化后没有可发送内容（原文 ${replyText.length} 字），未发送`);
+      return;
+    }
     for (const bubble of bubbles) {
       // 拟人打字延迟：按字数停顿，模拟真人逐字输入，单条消息封顶。
       if (store.config.humanize.typingDelay) {
@@ -440,8 +473,12 @@ function apply(ctx: any, _config: unknown) {
         );
         if (delay > 0) await sleep(delay);
       }
-      bridge.sendText(peer, bubble);
-      log("info", `${tag} ${peer}：${truncate(bubble)}`);      if (store.config.humanize.bubbleGapMs > 0) await sleep(store.config.humanize.bubbleGapMs);
+      const ok = bridge.sendText(peer, bubble);
+      // sendText 返回 false 通常是桥接进程没在跑，之前会被静默吞掉，
+      // 表现为「日志里没有发出消息的提示」。
+      if (ok) log("info", `${tag} ${peer}：${truncate(bubble)}`);
+      else log("error", `${tag} ${peer}：发送失败（桥接未运行？）— ${truncate(bubble)}`);
+      if (store.config.humanize.bubbleGapMs > 0) await sleep(store.config.humanize.bubbleGapMs);
     }
     lastReplied.set(peer, Date.now());
     sessionMap.touch(peer);
@@ -463,7 +500,10 @@ function apply(ctx: any, _config: unknown) {
   /** 真正触发一次搭话（force=测试：绕过静默/频率，且不改记账）。 */
   async function careFire(peer: string, force = false) {
     try {
-      if (inFlightPeers.has(peer) && !force) return;
+      if (inFlightPeers.has(peer) && !force) {
+        log("debug", `主动搭话跳过 ${peer}：该会话正在处理消息`);
+        return;
+      }
       const peerType: PeerType = peer.endsWith("@chatroom") ? "group" : "contact";
       const displayName = sessionMap.list().find((s) => s.peer === peer)?.binding.displayName ?? "";
       const agent = await getOrCreateAgent(peer, peerType, displayName);
@@ -493,9 +533,28 @@ function apply(ctx: any, _config: unknown) {
         logger.warn(`[${name}] 主动搭话 ${peer} 等待超时，跳过`);
       });
 
-      if (assistantCount(agent) <= before) return;
+      // 兜底轮询：followup 是异步投递，若 agent 当时正好 idle，whenIdle() 可能在
+      // 新的一轮还没启动时就返回，assistantCount 仍是旧值 —— 会误判成「没回复」。
+      // 这里补一个短暂轮询，等消息真正落进会话。
+      let waited = 0;
+      while (assistantCount(agent) <= before && waited < 15_000) {
+        await sleep(300);
+        waited += 300;
+      }
+
+      if (assistantCount(agent) <= before) {
+        log("warn", `主动搭话 ${peer}：模型没有产生新回复（等待 ${waited}ms 后仍未写入会话，可能是 followup 未被处理）`);
+        return;
+      }
       const replyText = extractLastAssistantText(agent);
-      if (!replyText || /\(跳过\)|\(暂不|\(不打扰|\(沉默/.test(replyText)) return;
+      if (!replyText) {
+        log("warn", `主动搭话 ${peer}：取到了新 assistant 消息但正文为空`);
+        return;
+      }
+      if (/\(跳过\)|\(暂不|\(不打扰|\(沉默/.test(replyText)) {
+        log("info", `主动搭话 ${peer}：模型选择跳过（${truncate(replyText, 40)}）`);
+        return;
+      }
 
       await sendBubbles(peer, replyText, "", force ? "主动搭话(测试)" : "主动搭话");
       if (!force) {
@@ -518,17 +577,45 @@ function apply(ctx: any, _config: unknown) {
         careSentToday = 0;
       }
       const decision = careDue(store.config.care, { lastSentTs: careLastSentTs, sentToday: careSentToday, now });
-      if (!decision.due) return;
+      if (!decision.due) {
+        // 只在原因变化时打一条，避免每轮轮询刷屏；这样用户能看到「为什么没发」。
+        if (careLastReason !== decision.reason) {
+          careLastReason = decision.reason;
+          const reasonText: Record<string, string> = {
+            disabled: "主动关心未启用",
+            out_of_window: "不在允许的时间窗内",
+            daily_limit: "已达今日上限",
+            too_soon: "距上次搭话还太近",
+            due: "已到期",
+          };
+          log(
+            "debug",
+            `主动搭话未触发：${reasonText[decision.reason] ?? decision.reason}` +
+            `（今日 ${decision.sentToday}/${decision.maxPerDay}，` +
+            `距上次 ${decision.gapMinutes === null ? "从未发过" : decision.gapMinutes + " 分钟"}，` +
+            `当前 ${decision.now}）`,
+          );
+        }
+        return;
+      }
+      careLastReason = "";
 
       // 选一个不在静默期、当前空闲的目标。
       const quietMs = Math.max(0, store.config.care.quietAfterMinutes ?? 20) * 60_000;
       const targets = careTargets();
+      if (targets.length === 0) {
+        log("warn", `主动搭话没有可用目标：还没有任何微信对端绑定到会话（先收发一条消息）`);
+        return;
+      }
       const candidate = targets.find((peer) => {
         if (inFlightPeers.has(peer)) return false;
         const last = lastReplied.get(peer) ?? 0;
         return now - last > quietMs;
       });
-      if (!candidate) return;
+      if (!candidate) {
+        log("debug", `主动搭话暂缓：${targets.length} 个目标都在安静期内（${store.config.care.quietAfterMinutes ?? 20} 分钟内有过互动）`);
+        return;
+      }
 
       await careFire(candidate);
     } catch (error) {
@@ -539,6 +626,16 @@ function apply(ctx: any, _config: unknown) {
   const careTimer = setInterval(() => { void careTick(); }, careTickMs);
   // 启动后稍等再做第一次判定（等 agent/会话就绪）。
   setTimeout(() => { void careTick(); }, 60_000);
+  if (store.config.care?.enabled) {
+    log(
+      "info",
+      `主动关心已启用：每 ${store.config.care.everyMinutes} 分钟判定一次` +
+      `（±${store.config.care.jitterMinutes} 抖动，每日上限 ${store.config.care.maxPerDay}，` +
+      `时间窗 ${(store.config.care.windows ?? []).join(" / ") || "全天"}）`,
+    );
+  } else {
+    log("info", "主动关心未启用");
+  }
 
   // -- 朋友圈自动循环 --------------------------------------------------------
   // 总开关开启时，按 readIntervalMin 定时读朋友圈；autoLike 自动点赞新动态，
@@ -658,9 +755,18 @@ function apply(ctx: any, _config: unknown) {
     }
     try {
       const sessionId = String(session?.id ?? "");
-      if (!sessionId) return;
+      if (!sessionId) {
+        // 事件签名变了（第一个参数不再是 session）时会走到这里，必须报出来，
+        // 否则表现为「定时投递完全没反应、日志也没有任何信息」。
+        diagOnce("evt-no-session", "warn", `收到 ${type} 事件但拿不到 session.id，事件参数结构可能已变化`);
+        return;
+      }
       const peer = peerOfSession(sessionId);
-      if (!peer) return; // 不是绑定到微信的会话
+      if (!peer) {
+        // 绑定关系失效（DSH 重建会话后 sessionId 会变）也会导致静默不投递。
+        diagOnce(`evt-no-peer:${sessionId}`, "debug", `定时投递：会话 ${sessionId.slice(0, 8)}… 未绑定微信对端，跳过`);
+        return;
+      }
       const data = event?.data ?? {};
 
       if (type === "turn/start") {
@@ -670,10 +776,17 @@ function apply(ctx: any, _config: unknown) {
       }
 
       if (type === "user/message") {
-        if (data?.source?.kind !== "schedule") return;
+        const kind = data?.source?.kind;
+        if (kind !== "schedule") {
+          diagOnce(`evt-kind:${String(kind)}`, "debug", `收到 user/message（source.kind=${String(kind)}），不是定时任务，不投递`);
+          return;
+        }
         // UserMessage 本身不带 turn，用当前打开的轮次。
         const turn = Number(data?.turn ?? openTurns.get(sessionId));
-        if (!Number.isFinite(turn)) return;
+        if (!Number.isFinite(turn)) {
+          log("warn", `定时投递：检测到 schedule 消息但拿不到 turn（${peer}），跳过`);
+          return;
+        }
         let set = scheduleTurns.get(sessionId);
         if (!set) {
           set = new Set<number>();
@@ -708,7 +821,14 @@ function apply(ctx: any, _config: unknown) {
       scheduleAnswers.delete(key);
 
       const reason = typeof data?.reason === "string" ? data.reason : data?.reason?.kind;
-      if (reason !== "completed" || !text) return;
+      if (reason !== "completed" || !text) {
+        log(
+          "debug",
+          `定时投递跳过（${peer}）：reason=${String(reason)}，回复${text ? ` ${text.length} 字` : "为空"}`,
+        );
+        return;
+      }
+      log("info", `定时任务回复已捕获（${peer}，${text.length} 字），正在投递…`);
       void sendBubbles(peer, text, "", "定时投递").catch((error) =>
         logger.warn(`[${name}] 定时投递失败 (${peer}): ${String(error)}`),
       );
@@ -1670,14 +1790,30 @@ function apply(ctx: any, _config: unknown) {
         };
       }
       logger.info(`[${name}] 定时任务投递已启用（监听 session/event）`);
+      log("info", "定时任务投递已启用（监听 session/event）");
     } else {
       logger.warn(`[${name}] ctx.on 不可用，定时任务投递无法启用。`);
+      log("warn", "ctx.on 不可用，定时任务投递无法启用。");
     }
   } catch (error) {
     logger.warn(`[${name}] 订阅 session/event 失败: ${String(error)}`);
+    log("warn", `订阅 session/event 失败：${String(error)}`);
   }
 
   ctx.effect(() => {
+    // 启动自检：把主动投递依赖的几个能力是否可用打出来，
+    // 避免「功能静默失效、日志什么都没有」。
+    try {
+      const sessions: any = (ctx as any).sessions;
+      const keys = sessions && typeof sessions === "object" ? Object.keys(sessions).slice(0, 12) : [];
+      log(
+        "debug",
+        `启动自检：ctx.on=${typeof (ctx as any).on}，ctx.sessions=${sessions ? "可用" : "不可用"}` +
+        (keys.length ? `（${keys.join(", ")}）` : ""),
+      );
+    } catch {
+      /* 自检失败不影响功能 */
+    }
     // 启动 DSH 时自动启动桥接（独立于「启用自动回复」开关）。
     if (store.config.autoStart) {
       void startBridge();
