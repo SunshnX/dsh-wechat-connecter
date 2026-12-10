@@ -1413,10 +1413,37 @@ function apply(ctx: any, _config: unknown) {
 
     void (async () => {
       try {
-        const res = await fetch(url, {
-          headers: { Accept: "application/json", "User-Agent": "dsh-wechat-connecter" },
-        });
-        if (!res.ok || !res.body) throw new Error(`下载失败：HTTP ${res.status}`);
+        // 词库有 3MB 左右，慢网络下首次连接容易断。重试 3 次，每次独立超时。
+        let res: Response | null = null;
+        let lastError: unknown = null;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          const ac = new AbortController();
+          const timer = setTimeout(() => ac.abort(), 120_000);
+          try {
+            memesProgress = {
+              percent: 0,
+              phase: attempt === 1 ? "连接中" : `重试 ${attempt}/3`,
+              line: "",
+              done: false,
+            };
+            const r = await fetch(url, {
+              headers: { Accept: "application/json", "User-Agent": "dsh-wechat-connecter" },
+              signal: ac.signal,
+            });
+            clearTimeout(timer);
+            if (r.ok && r.body) {
+              res = r;
+              break;
+            }
+            lastError = new Error(`HTTP ${r.status}`);
+          } catch (error) {
+            clearTimeout(timer);
+            lastError = error;
+          }
+          if (attempt < 3) await sleep(1500 * attempt);
+        }
+        if (!res || !res.body) throw new Error(`下载失败：${String(lastError)}`);
+
         const total = Number(res.headers.get("content-length") ?? 0);
         const part = `${dest}.part`;
         let received = 0;
@@ -1460,7 +1487,8 @@ function apply(ctx: any, _config: unknown) {
         } catch {
           /* 备份失败不影响主流程 */
         }
-        writeFileSync(dest, JSON.stringify(merged, null, 2), "utf8");
+        // 7000 条用缩进会膨胀到 5MB，写紧凑格式（词库是给程序读的，手改建议用设置页）。
+        writeFileSync(dest, JSON.stringify(merged), "utf8");
         try {
           rmSync(part, { force: true });
         } catch {
