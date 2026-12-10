@@ -22,3 +22,6 @@ __pycache__/
 
 # 本地留存的安装包（供回退用，不提交）
 artifacts/
+
+# 内置离线词库（需要提交，用于 release 分发）
+!data/memes.json
