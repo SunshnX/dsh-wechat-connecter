@@ -902,6 +902,24 @@ function apply(ctx: any, _config: unknown) {
     const peerType: PeerType = msg.peerType === "group" ? "group" : "contact";
     const peer = msg.username;
 
+    // /updata（兼容 /update）指令：原样投给 DSH 并触发立即更新。
+    // 必须在合并缓冲和 shouldReply 之前拦截，否则会被加上时间戳、被连发合并、
+    // 或被「未满足回复规则」直接丢掉。
+    // 群聊要求 @ 机器人或带 botName，避免群里任何人一句话就把插件更新了。
+    const rawCommand = String(msg.content ?? "").trim();
+    // 容忍「@机器人 /updata」这种带 @ 前缀的写法。
+    const asCommand = rawCommand.replace(/^@\S+\s+/, "").trim();
+    if (/^\/(updata|update)\s*$/i.test(asCommand)) {
+      const allowed = peerType === "contact"
+        || Boolean(msg.isAt)
+        || Boolean(store.config.botName && rawCommand.includes(store.config.botName));
+      if (allowed) {
+        void handleUpdateCommand(peer, peerType, msg, asCommand);
+        return;
+      }
+      log("debug", `群聊里收到更新指令但未 @ 机器人，已忽略（${peer}）`);
+    }
+
     // 记录收到的消息到实时日志。
     const fromLabel = peerType === "group"
       ? `群聊 ${peer}（${msg.senderName || msg.senderId || "?"}）`
@@ -1091,9 +1109,125 @@ function apply(ctx: any, _config: unknown) {
     return { ok: true, message: "桥接已停止。" };
   }
 
+  /**
+   * 启动「立即更新」：面板按钮和微信 /updata 指令共用这一条路径。
+   * 返回是否已启动；下载安装本身在后台跑，进度写 updateProgress。
+   */
+  async function startUpdate(): Promise<{ started: boolean; message: string }> {
+    if (updating) return { started: true, message: "更新进行中，请稍候…" };
+    let check: { hasUpdate?: boolean; latestVersion?: string | null; message?: string } = {};
+    try {
+      check = await checkForUpdate(store.config.github.repo);
+    } catch (error) {
+      return { started: false, message: `检查更新失败：${String(error)}` };
+    }
+    if (!check.hasUpdate || !check.latestVersion) {
+      return { started: false, message: check.message || "已是最新版本。" };
+    }
+    const cli = resolveDshCli(process.execPath);
+    if (!cli) {
+      return { started: false, message: "未找到 DSH 命令行工具（dsh.cmd），无法自动更新。请手动安装。" };
+    }
+    const target = check.latestVersion;
+    updating = true;
+    updateResult = null;
+    updateProgress = { percent: 0, phase: "检查更新", line: "", done: false };
+    void (async () => {
+      try {
+        log("info", `[${name}] 开始更新到 ${target}…`);
+        // 先自愈：profile 里若有指向已删除 tgz 的悬空依赖，pnpm 会直接 ENOENT
+        // 导致任何插件都装不上。这里提前摘掉并备份。
+        const repair = repairDanglingTgzDeps(profileDir());
+        if (repair.removed.length) {
+          log("warn", `[${name}] 已清理悬空的本地依赖：${repair.removed.join(", ")}（备份 ${repair.backup}）`);
+        }
+        updateProgress = { percent: 6, phase: "获取安装包信息", line: "", done: false };
+        const asset = await findReleaseAsset(store.config.github.repo, `v${target}`);
+        if (!asset) throw new Error("release 里找不到 dsh-wechat-connecter-*.tgz 安装包");
+        updateProgress = { percent: 10, phase: "下载安装包", line: asset.assetName, done: false };
+        const tgz = await downloadTgz(asset.downloadUrl, asset.assetName, (fraction, received, total) => {
+          // 下载占总进度的 10% ~ 55%。
+          const percent = fraction < 0 ? -1 : Math.round(10 + fraction * 45);
+          const mb = (n: number) => (n / 1024 / 1024).toFixed(1);
+          updateProgress = {
+            percent,
+            phase: "下载安装包",
+            line: total > 0 ? `${mb(received)} / ${mb(total)} MB` : `${mb(received)} MB`,
+            done: false,
+          };
+        });
+        log("info", `[${name}] 已下载 ${asset.assetName}，正在安装…`);
+        updateProgress = { percent: 58, phase: "安装插件", line: "dsh plugin add …", done: false };
+        const result = await installTgz(cli, currentProfile(), tgz, (line) => {
+          if (line) {
+            logger.debug(`[${name}][update] ${line}`);
+            // 安装阶段没有精确进度，用输出行推进 58% → 95%（到 95 封顶）。
+            const cur = updateProgress?.percent ?? 58;
+            updateProgress = {
+              percent: Math.min(95, Math.max(58, cur + 2)),
+              phase: "安装插件",
+              line: line.slice(0, 120),
+              done: false,
+            };
+          }
+        });
+        updateProgress = { percent: 100, phase: result.ok ? "完成" : "失败", line: "", done: true };
+        updateResult = {
+          ok: result.ok,
+          message: result.ok ? `已更新到 ${target}，请重启 DSH 生效。` : `安装失败：${result.message}`,
+        };
+        log("info", `[${name}] ${updateResult.message}`);
+      } catch (error) {
+        updateProgress = { percent: 100, phase: "失败", line: String(error).slice(0, 120), done: true };
+        updateResult = { ok: false, message: `更新失败：${String(error)}` };
+        log("warn", `[${name}] ${updateResult.message}`);
+      } finally {
+        updating = false;
+      }
+    })();
+    return { started: true, message: `正在更新到 ${target}…` };
+  }
+
+  /**
+   * 微信 /updata 指令：原样投给 DSH（不加时间戳、不参与合并），再触发立即更新。
+   * 更新完成后把结果发回微信（DSH 只是换了磁盘文件，进程不重启，所以能发出去）。
+   */
+  async function handleUpdateCommand(peer: string, peerType: PeerType, msg: InboundMessage, command: string) {
+    log("info", `收到更新指令（${peer}）：${command}`);
+    // 原样投递：让会话里留下这条指令，且不带任何前缀修饰。
+    try {
+      const agent = await getOrCreateAgent(peer, peerType, msg.displayName);
+      agent.followup({
+        id: randomUUID(),
+        role: "user",
+        content: [{ type: "text", text: command }],
+        source: { kind: "user" },
+      });
+    } catch (error) {
+      logger.warn(`[${name}] 更新指令投递 DSH 失败: ${String(error)}`);
+    }
+    const started = await startUpdate();
+    try {
+      await sendBubbles(peer, started.message, "", "更新");
+    } catch (error) {
+      logger.warn(`[${name}] 更新指令回复失败: ${String(error)}`);
+    }
+    // 若更新真的跑起来了，结束后再补一条结果（成功/失败都发）。
+    if (started.started && /正在更新/.test(started.message)) {
+      const timer = setInterval(() => {
+        if (updating) return;
+        clearInterval(timer);
+        const result = updateResult?.message;
+        if (!result) return;
+        void sendBubbles(peer, result, "", "更新").catch(() => undefined);
+      }, 2000);
+      // 兜底：10 分钟后无论成败都停掉轮询，避免定时器泄漏。
+      setTimeout(() => clearInterval(timer), 10 * 60_000).unref?.();
+    }
+  }
+
   // -- management RPC --------------------------------------------------------
   const RPC_ENDPOINT = `${name}/management`;
-
   /**
    * 回给前端的配置副本：抹掉所有明文凭据，只给「是否已配置 + 掩码」。
    * 这样即使前端、日志、调试面板把 config 打出来，也不会泄露 Key。
@@ -1388,77 +1522,12 @@ function apply(ctx: any, _config: unknown) {
           return { ok: true, value };
         }
         case "update.install": {
-          if (updating) return { ok: true, value: { running: true, message: "更新进行中…" } };
-          const check = await checkForUpdate(store.config.github.repo);
-          if (!check.hasUpdate || !check.latestVersion) {
-            return fail("no-update", check.message || "已是最新版本。");
+          const r = await startUpdate();
+          // 已是最新 / 找不到 CLI / 检查失败都算「没启动」，带原因回前端。
+          if (!r.started && !/更新进行中/.test(r.message)) {
+            return fail("update-not-started", r.message);
           }
-          const cli = resolveDshCli(process.execPath);
-          if (!cli) return fail("no-cli", "未找到 DSH 命令行工具（dsh.cmd），无法自动更新。请用 README 里的方式手动安装。");
-          updating = true;
-          updateResult = null;
-          updateProgress = { percent: 0, phase: "检查更新", line: "", done: false };
-          void (async () => {
-            try {
-              log("info", `[${name}] 开始更新到 ${check.latestVersion}…`);
-              // 先自愈：profile 里若有指向已删除 tgz 的悬空依赖，pnpm 会直接 ENOENT
-              // 导致任何插件都装不上。这里提前摘掉并备份。
-              const repair = repairDanglingTgzDeps(profileDir());
-              if (repair.removed.length) {
-                log("warn", `[${name}] 已清理悬空的本地依赖：${repair.removed.join(", ")}（备份 ${repair.backup}）`);
-              }
-              updateProgress = { percent: 6, phase: "获取安装包信息", line: "", done: false };
-              const asset = await findReleaseAsset(store.config.github.repo, `v${check.latestVersion}`);
-              if (!asset) throw new Error("release 里找不到 dsh-wechat-connecter-*.tgz 安装包");
-              updateProgress = { percent: 10, phase: "下载安装包", line: asset.assetName, done: false };
-              const tgz = await downloadTgz(asset.downloadUrl, asset.assetName, (fraction, received, total) => {
-                // 下载占总进度的 10% ~ 55%。
-                const percent = fraction < 0
-                  ? -1
-                  : Math.round(10 + fraction * 45);
-                const mb = (n: number) => (n / 1024 / 1024).toFixed(1);
-                updateProgress = {
-                  percent,
-                  phase: "下载安装包",
-                  line: total > 0 ? `${mb(received)} / ${mb(total)} MB` : `${mb(received)} MB`,
-                  done: false,
-                };
-              });
-              log("info", `[${name}] 已下载 ${asset.assetName}，正在安装…`);
-              updateProgress = { percent: 58, phase: "安装插件", line: "dsh plugin add …", done: false };
-              const result = await installTgz(cli, currentProfile(), tgz, (line) => {
-                if (line) {
-                  logger.debug(`[${name}][update] ${line}`);
-                  // 安装阶段没有精确进度，用输出行推进 58% → 95%（到 95 封顶）。
-                  const cur = updateProgress?.percent ?? 58;
-                  updateProgress = {
-                    percent: Math.min(95, Math.max(58, cur + 2)),
-                    phase: "安装插件",
-                    line: line.slice(0, 120),
-                    done: false,
-                  };
-                }
-              });
-              updateProgress = {
-                percent: 100,
-                phase: result.ok ? "完成" : "失败",
-                line: "",
-                done: true,
-              };
-              updateResult = {
-                ok: result.ok,
-                message: result.ok ? `已更新到 ${check.latestVersion}，请重启 DSH 生效。` : `安装失败：${result.message}`,
-              };
-              log("info", `[${name}] ${updateResult.message}`);
-            } catch (error) {
-              updateProgress = { percent: 100, phase: "失败", line: String(error).slice(0, 120), done: true };
-              updateResult = { ok: false, message: `更新失败：${String(error)}` };
-              log("warn", `[${name}] ${updateResult.message}`);
-            } finally {
-              updating = false;
-            }
-          })();
-          return { ok: true, value: { running: true, message: `正在更新到 ${check.latestVersion}…` } };
+          return { ok: true, value: { running: true, message: r.message } };
         }
         case "care.test": {
           // 测试按钮：指定对端（或第一个绑定对端）强制触发一次搭话，绕过判定与记账。
