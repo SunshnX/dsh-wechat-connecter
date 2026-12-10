@@ -40,6 +40,8 @@ export interface BridgeStatus {
   depsProgress: { percent: number; phase: string; line: string; done: boolean } | null;
   updating: boolean;
   updateProgress: { percent: number; phase: string; line: string; done: boolean } | null;
+  memesDownloading?: boolean;
+  memesProgress?: { percent: number; phase: string; line: string; done: boolean } | null;
   updateResult: { ok: boolean; message: string } | null;
   config: Config;
 }
@@ -130,6 +132,8 @@ export interface Config {
   };
   memes: {
     enabled: boolean;
+    /** 词库下载地址；留空用内置默认（release asset）。 */
+    url?: string;
   };
   github: {
     repo: string;
@@ -281,6 +285,14 @@ export class Api {
   }
   savePersona(name: string, content: string): Promise<Config["persona"]> {
     return this.call("persona.save", { name, content });
+  }
+
+  // -- 梗库 --
+  memesInfo(): Promise<{ count: number; path: string; url: string }> {
+    return this.call("memes.info");
+  }
+  downloadMemes(): Promise<{ started: boolean; message: string }> {
+    return this.call("memes.download");
   }
 
   // -- 人设 / 世界书 / 梗库（独立文件）--

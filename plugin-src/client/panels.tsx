@@ -248,6 +248,12 @@ export function WechatPanel(props: { api: Api }) {
   const [voiceNotice, setVoiceNotice] = React.useState<string | null>(null);
   // API Key 输入框的本地缓冲：服务端不回传明文，只有用户新输入时才发出去。
   const [voiceKeyInput, setVoiceKeyInput] = React.useState("");
+  // 词库下载状态（进度由 status 轮询带回）
+  const [memesStatus, setMemesStatus] = React.useState<{
+    downloading: boolean;
+    progress: { percent: number; phase: string; line: string; done: boolean } | null;
+  }>({ downloading: false, progress: null });
+  const [memesNotice, setMemesNotice] = React.useState<string | null>(null);
 
   // -- persona state --
   const [personaName, setPersonaName] = React.useState("");
@@ -270,6 +276,10 @@ export function WechatPanel(props: { api: Api }) {
       setDepsProgress(s.depsProgress ?? null);
       setUpdating(Boolean(s.updating));
       setUpdateProgress(s.updateProgress ?? null);
+      setMemesStatus({
+        downloading: Boolean(s.memesDownloading),
+        progress: s.memesProgress ?? null,
+      });
       if (s.updateResult && !s.updating) setUpdateNotice(s.updateResult);
       // 安装依赖结束后宿主半会带最新 depsResult，直接用它刷新显示，
       // 不必再手动点「检查依赖」（另一台电脑装完仍显示未安装的问题）。
@@ -1287,7 +1297,48 @@ export function WechatPanel(props: { api: Api }) {
         "词库文件：",
         h("code", { className: "wc-graph-path" }, loreList?.dirs?.memes ?? "memes.json"),
       ),
-      h("p", { className: "wc-hint" }, "键是梗名，值里写 summary（释义）/ aliases（别名）/ usage（怎么接）/ origin（出处）。词条名建议 ≥2 字，单字梗请补别名（如「典」加「典中典 / 太典了」），否则容易误中「字典」这类词。改完下一轮生效，全程不联网。"),
+      h(
+        "div",
+        { className: "wc-actions" },
+        h("button", {
+          className: "wc-btn",
+          disabled: memesStatus.downloading,
+          onClick: () => {
+            setMemesNotice(null);
+            api.downloadMemes()
+              .then((r) => { setMemesNotice(r.message); refreshStatus(); })
+              .catch((err: any) => setMemesNotice(String(err?.message ?? err ?? "下载失败")));
+          },
+        }, memesStatus.downloading ? "下载中…" : "联网下载离线词库"),
+        h("span", { className: "wc-hint" }, "从项目 release 拉一份完整词库；你手工改过或自建的词条会保留，只补缺的。"),
+        memesNotice ? h("span", { className: "wc-success" }, memesNotice) : null,
+      ),
+      // 下载进度条（复用更新页的样式）
+      memesStatus.progress
+        ? h(
+            "div",
+            { className: "wc-progress" },
+            h(
+              "div",
+              { className: "wc-progress-head" },
+              h("span", null, memesStatus.progress.phase),
+              h("span", { className: "wc-progress-pct" },
+                memesStatus.progress.percent < 0 ? "…" : `${memesStatus.progress.percent}%`),
+            ),
+            h(
+              "div",
+              { className: "wc-progress-bar" },
+              h("div", {
+                className: "wc-progress-fill" + (memesStatus.progress.done && memesStatus.progress.phase === "失败" ? " error" : ""),
+                style: { width: `${Math.max(2, Math.min(100, memesStatus.progress.percent < 0 ? 8 : memesStatus.progress.percent))}%` },
+              }),
+            ),
+            memesStatus.progress.line
+              ? h("div", { className: "wc-progress-line" }, memesStatus.progress.line)
+              : null,
+          )
+        : null,
+      h("p", { className: "wc-hint" }, "键是梗名，值里写 summary（释义）/ aliases（别名）/ usage（怎么接）/ origin（出处）。词条名建议 ≥2 字，单字梗请补别名（如「典」加「典中典 / 太典了」），否则容易误中「字典」这类词。改完下一轮生效。"),
     ),
     activeTab === "bridge" && h(
       "div",

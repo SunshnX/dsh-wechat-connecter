@@ -9,7 +9,9 @@
 //   5. A management RPC surface drives the browser settings card.
 
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, existsSync } from "node:fs";
+import { mkdirSync, readFileSync, existsSync, writeFileSync, copyFileSync, rmSync, createWriteStream } from "node:fs";
+import { pipeline } from "node:stream/promises";
+import { Readable } from "node:stream";
 import { createRequire } from "node:module";
 import { isAbsolute, join, resolve } from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -1379,6 +1381,111 @@ function apply(ctx: any, _config: unknown) {
     }
   }
 
+  // -- 梗库下载 --------------------------------------------------------------
+  /** 词库发布地址：走 release asset，与插件更新同一条已验证可达的网络路径。 */
+  const MEME_BOOK_URL = "https://github.com/SunshnX/dsh-wechat-connecter/releases/download/memes-latest/memes.json";
+  let memesDownloading = false;
+  let memesProgress: { percent: number; phase: string; line: string; done: boolean } | null = null;
+  let memesInfo: { count: number; path: string; url: string } | null = null;
+
+  /** 当前词库里有多少条（给设置页显示）。 */
+  function readMemesInfo() {
+    try {
+      const dirs = loreDirs();
+      const book = loadMemeBook(dirs.memes);
+      memesInfo = { count: countMemes(book), path: dirs.memes, url: MEME_BOOK_URL };
+    } catch {
+      memesInfo = { count: 0, path: "", url: MEME_BOOK_URL };
+    }
+    return memesInfo;
+  }
+
+  /**
+   * 联网下载离线词库。
+   * 合并策略：**用户已有的词条优先保留**，只补下载包里没有的 —— 避免把手工改过/自建的梗冲掉。
+   */
+  async function startMemesDownload(): Promise<{ started: boolean; message: string }> {
+    if (memesDownloading) return { started: true, message: "词库正在下载中…" };
+    const url = String((store.config as any).memes?.url ?? "").trim() || MEME_BOOK_URL;
+    memesDownloading = true;
+    memesProgress = { percent: 0, phase: "连接中", line: "", done: false };
+    const dest = loreDirs().memes;
+
+    void (async () => {
+      try {
+        const res = await fetch(url, {
+          headers: { Accept: "application/json", "User-Agent": "dsh-wechat-connecter" },
+        });
+        if (!res.ok || !res.body) throw new Error(`下载失败：HTTP ${res.status}`);
+        const total = Number(res.headers.get("content-length") ?? 0);
+        const part = `${dest}.part`;
+        let received = 0;
+        const source = Readable.fromWeb(res.body as any);
+        source.on("data", (chunk: Buffer) => {
+          received += chunk.length;
+          memesProgress = {
+            percent: total > 0 ? Math.min(100, Math.round((received / total) * 100)) : -1,
+            phase: "下载中",
+            line: total > 0 ? `${(received / 1024).toFixed(0)} / ${(total / 1024).toFixed(0)} KB` : `${(received / 1024).toFixed(0)} KB`,
+            done: false,
+          };
+        });
+        await pipeline(source, createWriteStream(part));
+
+        memesProgress = { percent: 100, phase: "校验", line: "", done: false };
+        // 校验：必须是可解析的 JSON，且至少有一条带 summary 的词条。
+        const raw = readFileSync(part, "utf8");
+        const downloaded = loadMemeBook(part);
+        if (downloaded.entries.length === 0) throw new Error("下载内容不是有效词库（没有可用词条）");
+        const parsed = JSON.parse(raw);
+
+        // 合并：已有词条优先。
+        const existing = loadMemeBook(dest);
+        const merged: Record<string, any> = {};
+        for (const [k, v] of Object.entries(parsed as Record<string, any>)) merged[k] = v;
+        let kept = 0;
+        for (const e of existing.entries) {
+          const key = e.title;
+          if (key in merged) kept += 1;
+          merged[key] = {
+            aliases: e.aliases,
+            summary: e.summary,
+            ...(e.usage ? { usage: e.usage } : {}),
+            ...(e.origin ? { origin: e.origin } : {}),
+          };
+        }
+        // 备份旧词库，写回合并结果。
+        try {
+          if (existsSync(dest)) copyFileSync(dest, `${dest}.bak`);
+        } catch {
+          /* 备份失败不影响主流程 */
+        }
+        writeFileSync(dest, JSON.stringify(merged, null, 2), "utf8");
+        try {
+          rmSync(part, { force: true });
+        } catch {
+          /* ignore */
+        }
+
+        const added = Math.max(0, Object.keys(merged).length - existing.entries.length);
+        const info = readMemesInfo();
+        memesProgress = {
+          percent: 100,
+          phase: "完成",
+          line: `新增 ${added} 条，保留 ${kept} 条本地改动，共 ${info.count} 条`,
+          done: true,
+        };
+        log("info", `词库下载完成：新增 ${added} 条，保留本地 ${kept} 条，共 ${info.count} 条`);
+      } catch (error) {
+        memesProgress = { percent: 100, phase: "失败", line: String(error).slice(0, 120), done: true };
+        log("warn", `词库下载失败：${String(error)}`);
+      } finally {
+        memesDownloading = false;
+      }
+    })();
+    return { started: true, message: "开始下载词库…" };
+  }
+
   // -- management RPC --------------------------------------------------------
   const RPC_ENDPOINT = `${name}/management`;
   /**
@@ -1414,6 +1521,9 @@ function apply(ctx: any, _config: unknown) {
               updating,
               updateProgress,
               updateResult,
+              memesDownloading,
+              memesProgress,
+              memesInfo,
               config: sanitizeConfig(store.config),
             },
           };
@@ -1537,6 +1647,13 @@ function apply(ctx: any, _config: unknown) {
         }
         case "voice.credential": {
           return { ok: true, value: asrCredentialStatus() };
+        }
+        case "memes.info": {
+          return { ok: true, value: readMemesInfo() };
+        }
+        case "memes.download": {
+          const r = await startMemesDownload();
+          return { ok: true, value: r };
         }
         case "config.set": {
           const patch = payload?.patch ?? {};
