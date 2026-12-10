@@ -134,13 +134,16 @@ export function humanizeReply(
   if (!text) return [];
 
   // Anti-parroting: drop replies that merely echo the inbound message.
+  //
+  // 注意：`"".includes("")` / `x.includes("")` 在 JS 里恒为 true。主动搭话和
+  // 定时投递没有「收到的消息」，传进来的是空串 —— 若不先排除，任何短回复都会
+  // 被当成复读丢掉（表现为「拟人化后没有可发送内容」）。
   if (h.dedupeRepeat) {
-    const r = normalizeForCompare(text);
     const u = normalizeForCompare(inboundText);
-    if (r && (r === u || u.includes(r) || r.includes(u) && r.length >= Math.min(6, u.length))) {
-      // Echoing a short phrase adds nothing; suppress. Long inbound that fully
-      // contains a short reply is still a parroted echo.
-      if (r.length < 24) return [];
+    const r = normalizeForCompare(text);
+    if (u.length >= 4 && r && r.length < 24) {
+      // 完全一致、回复只是原话的一小段、或回复仅把原话包起来 —— 都算复读。
+      if (r === u || u.includes(r) || r.includes(u)) return [];
     }
   }
 
