@@ -309,12 +309,6 @@ export class Api {
     return this.call("persona.save", { name, content });
   }
 
-  // -- 应用 --
-  /** 重启 DSH（插件 / Python 改动需要重启才生效）。 */
-  restartApp(): Promise<{ scheduled: boolean }> {
-    return this.call("app.restart");
-  }
-
   // -- 朋友圈 --
   momentsPreview(limit = 10): Promise<MomentPreview> {
     return this.call("moments.preview", { limit });

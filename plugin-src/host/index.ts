@@ -9,13 +9,12 @@
 //   5. A management RPC surface drives the browser settings card.
 
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, existsSync, writeFileSync, appendFileSync, copyFileSync, rmSync, createWriteStream } from "node:fs";
+import { mkdirSync, readFileSync, existsSync, writeFileSync, copyFileSync, rmSync, createWriteStream } from "node:fs";
 import { pipeline } from "node:stream/promises";
 import { Readable } from "node:stream";
 import { createRequire } from "node:module";
 import { isAbsolute, join, resolve } from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { spawn } from "node:child_process";
 import z from "@deepseek-ai/schemastery";
 import { resolveDshHome } from "@deepseek-ai/dsh-home-paths";
 
@@ -1987,105 +1986,6 @@ function apply(ctx: any, _config: unknown) {
           }
           return { ok: true, value: { running: true, message: r.message } };
         }
-        // 重启 DSH：插件和 Python 的改动都要重启才生效，省得用户手动退。
-        //
-        // 实测插件跑在 utilityProcess 子进程里（process.type 为空，
-        // require("electron") 找不到模块），拿不到 Electron 的 app 对象，
-        // 所以 app.relaunch() 这条路走不通。
-        // 改为外部重启：起一个脱离当前进程的 cmd，延迟两秒后杀掉整个 DSH
-        // 再用原来的可执行文件路径拉起来。
-        case "app.restart": {
-          try {
-            bridge.stop();
-          } catch {
-            /* 停不掉也继续 */
-          }
-
-          const exe = process.execPath;
-          const exeName = exe.split(/[\\/]/).pop() ?? "";
-          log("warn", `收到重启指令：${exe}（进程名 ${exeName}），2 秒后重启`);
-
-          if (process.platform !== "win32") {
-            return fail(
-              "restart-unsupported",
-              `当前系统（${process.platform}）不支持自动重启，请手动退出 DSH 再打开。`,
-            );
-          }
-
-          // 为什么不直接 spawn("cmd.exe", ["/c", "..."])::
-          // Node 在 Windows 上会对参数做转义，含引号的长命令常被拼坏，
-          // 表现就是 spawn 成功但进程立刻退出、连日志都没写。
-          // 改为先写一个 .bat 到磁盘再执行，绕开命令行转义。
-          const restartLog = join(dataDir, "restart.log");
-          const batPath = join(dataDir, "restart.bat");
-          const nodeLog = (msg: string) => {
-            try {
-              // 日志统一用 ASCII：cmd 的 echo 按系统代码页(GBK)写，
-              // Node 按 UTF-8 写，混在一起必然乱码。两边都用英文最省事。
-              const stamp = new Date().toISOString().replace("T", " ").slice(0, 19);
-              appendFileSync(restartLog, `[${stamp}] node: ${msg}\n`, "utf8");
-            } catch {
-              /* 日志写不进去也不影响重启 */
-            }
-          };
-
-          nodeLog(`restart-request exe=${exe} name=${exeName}`);
-
-          const exeDir = exe.replace(/[\\/][^\\/]+$/, "");
-          // .bat 用 CRLF；内容保持纯 ASCII，避免代码页问题。
-          const lines = [
-            "@echo off",
-            // 每步都带时间戳和 errorlevel，出问题能一眼看出停在哪。
-            `echo [%time%] begin>>"${restartLog}"`,
-            "ping -n 3 127.0.0.1 >nul",
-            `echo [%time%] taskkill-before>>"${restartLog}"`,
-            `taskkill /F /IM "${exeName}" >>"${restartLog}" 2>&1`,
-            `echo [%time%] taskkill-after code=%errorlevel%>>"${restartLog}"`,
-            // 等 5 秒：强杀后单实例 Mutex / 句柄释放要时间，太急会被新实例自己挡回去。
-            "ping -n 6 127.0.0.1 >nul",
-            // 先切到 DSH 目录：explorer 起出来的进程会继承当前工作目录，
-            // 不在安装目录时 Electron 可能找不到自己的资源。
-            `cd /d "${exeDir}"`,
-            `echo [%time%] launch-before cwd=%cd%>>"${restartLog}"`,
-            // 关键：用 explorer 拉起，而不是 start。
-            // 我们这个 bat 是 DSH 的子进程，很可能还在 DSH 的 Job Object 里；
-            // 用 start 起的新进程会继承同一个 Job，旧 Job 一关就跟着死，
-            // 表现就是「拉起来了但立刻消失」。explorer.exe 是独立进程，起出来的
-            // DSH 不在这个 Job 里，父进程也变成了 explorer。
-            `explorer.exe "${exe}"`,
-            `echo [%time%] launch-after>>"${restartLog}"`,
-            "ping -n 6 127.0.0.1 >nul",
-            `echo [%time%] alive-check>>"${restartLog}"`,
-            `tasklist /FI "IMAGENAME eq ${exeName}" >>"${restartLog}" 2>&1`,
-            `echo [%time%] done>>"${restartLog}"`,
-            "exit /b 0",
-          ];
-          try {
-            writeFileSync(batPath, lines.join("\r\n"), "utf8");
-            nodeLog(`wrote-bat ${batPath}`);
-          } catch (error) {
-            nodeLog(`write-bat-failed: ${String(error)}`);
-            return fail("restart-failed", `写重启脚本失败：${String(error)}`);
-          }
-
-          try {
-            const child = spawn(`"${batPath}"`, [], {
-              detached: true,
-              stdio: "ignore",
-              windowsHide: true,
-              shell: true,
-            });
-            child.on("error", (err) => nodeLog(`spawn error: ${String(err)}`));
-            child.on("exit", (code) => nodeLog(`bat 退出，code=${String(code)}`));
-            child.unref();
-            nodeLog(`spawned-bat pid=${String(child.pid)}`);
-          } catch (error) {
-            nodeLog(`spawn-threw: ${String(error)}`);
-            return fail("restart-failed", `重启脚本没起来：${String(error)}`);
-          }
-          return { ok: true, value: { scheduled: true, method: "external-cmd" } };
-        }
-
         // 朋友圈缓存预览（诊断用）：看本地 DB 里到底有什么、字段叫什么。
         case "moments.preview": {
           if (bridge.status !== "running") {
