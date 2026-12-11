@@ -160,6 +160,20 @@ export class BridgeProcess {
     try {
       const event = JSON.parse(line) as BridgeEvent;
       if (!event || typeof event.event !== "string") throw new Error("no event");
+
+      // 通用应答：只要带 requestId 且有人在等，就直接交付。
+      // 之前这里是 switch 白名单，新加一个命令（比如 moments_debug）忘了登记，
+      // 桥接明明回了数据，前端却一直等到超时——报「读取超时（桥接没有响应）」。
+      const pendingRid = String((event as any).requestId ?? "");
+      if (pendingRid) {
+        const resolver = this.pendingRequests.get(pendingRid);
+        if (resolver) {
+          this.pendingRequests.delete(pendingRid);
+          resolver(event);
+          return;
+        }
+      }
+
       switch (event.event) {
         case "ready":
           this.setStatus("running");
