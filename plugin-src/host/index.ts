@@ -15,6 +15,7 @@ import { Readable } from "node:stream";
 import { createRequire } from "node:module";
 import { isAbsolute, join, resolve } from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { spawn } from "node:child_process";
 import z from "@deepseek-ai/schemastery";
 import { resolveDshHome } from "@deepseek-ai/dsh-home-paths";
 
@@ -1987,51 +1988,58 @@ function apply(ctx: any, _config: unknown) {
           return { ok: true, value: { running: true, message: r.message } };
         }
         // 重启 DSH：插件和 Python 的改动都要重启才生效，省得用户手动退。
-        // 原理与 DSH 自身的「重启」一致：app.relaunch() + app.exit(0)。
+        //
+        // 实测插件跑在 utilityProcess 子进程里（process.type 为空，
+        // require("electron") 找不到模块），拿不到 Electron 的 app 对象，
+        // 所以 app.relaunch() 这条路走不通。
+        // 改为外部重启：起一个脱离当前进程的 cmd，延迟两秒后杀掉整个 DSH
+        // 再用原来的可执行文件路径拉起来。
         case "app.restart": {
-          // 先把桥接停掉，避免 DSH 退出后留下孤立的 Python 子进程。
           try {
             bridge.stop();
           } catch {
-            /* 停不掉也继续重启 */
+            /* 停不掉也继续 */
           }
-          // 诊断信息先打出来：插件到底跑在主进程还是 worker/renderer，
-          // 直接决定能不能拿到 electron.app。
-          let electronApp: any = null;
-          let diag = "";
-          try {
-            const electron = require("electron");
-            electronApp = electron?.app ?? null;
-            diag = `electron keys=[${Object.keys(electron ?? {}).slice(0, 10).join(",")}] app=${electronApp ? "有" : "无"}`;
-          } catch (error) {
-            diag = `require('electron') 失败: ${String(error)}`;
-          }
-          log(
-            "info",
-            `重启诊断：process.type=${(process as any).type ?? "未知"}，` +
-            `electron 版本=${process.versions.electron ?? "无"}，` +
-            `execPath=${process.execPath}，${diag}`,
-          );
 
-          if (!electronApp?.relaunch || !electronApp?.exit) {
-            log("warn", "拿不到 electron.app，自动重启不可用");
+          const exe = process.execPath;
+          const exeName = exe.split(/[\\/]/).pop() ?? "";
+          log("warn", `收到重启指令：${exe}（进程名 ${exeName}），2 秒后重启`);
+
+          if (process.platform !== "win32") {
             return fail(
-              "restart-unavailable",
-              "当前环境拿不到 Electron 的 app 对象，没法自动重启。请手动退出 DSH 再打开。",
+              "restart-unsupported",
+              `当前系统（${process.platform}）不支持自动重启，请手动退出 DSH 再打开。`,
             );
           }
-          log("warn", "收到重启指令，DSH 将在 1 秒后退出并重新启动");
-          // 留一点时间把 RPC 回包和这条日志送出去，再退出。
-          setTimeout(() => {
-            try {
-              electronApp.relaunch();
-              electronApp.exit(0);
-            } catch (error) {
-              logger.warn(`[${name}] 重启 DSH 失败: ${String(error)}`);
-            }
-          }, 1000);
-          return { ok: true, value: { scheduled: true } };
+
+          // 顺序：先留 2 秒把回包和日志发出去 → taskkill 整棵进程树 →
+          // 再等 1 秒让进程真正收尾 → 用原路径重新拉起。
+          // 延时用 ping 而不是 timeout：detached 进程没有 stdin，
+          // timeout 会报 "Input redirection is not supported" 直接不执行。
+          // 全过程写进 restart.log，万一起不来还有据可查。
+          const restartLog = join(dataDir, "restart.log");
+          const script =
+            `ping -n 3 127.0.0.1 >nul & ` +
+            `echo [%date% %time%] taskkill ${exeName} >> "${restartLog}" 2>&1 & ` +
+            `taskkill /F /IM "${exeName}" >> "${restartLog}" 2>&1 & ` +
+            `ping -n 2 127.0.0.1 >nul & ` +
+            `echo [%date% %time%] start ${exe} >> "${restartLog}" 2>&1 & ` +
+            `start "" /D "${exe.replace(/[\\/][^\\/]+$/, "")}" "${exe}" >> "${restartLog}" 2>&1`;
+          try {
+            const child = spawn("cmd.exe", ["/c", script], {
+              detached: true,
+              stdio: "ignore",
+              windowsHide: true,
+            });
+            child.unref();
+            log("info", `重启命令已发出，日志见 ${restartLog}`);
+          } catch (error) {
+            log("warn", `重启命令启动失败：${String(error)}`);
+            return fail("restart-failed", `重启命令没起来：${String(error)}`);
+          }
+          return { ok: true, value: { scheduled: true, method: "external-cmd" } };
         }
+
         // 朋友圈缓存预览（诊断用）：看本地 DB 里到底有什么、字段叫什么。
         case "moments.preview": {
           if (bridge.status !== "running") {

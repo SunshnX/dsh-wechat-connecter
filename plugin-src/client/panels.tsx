@@ -549,7 +549,7 @@ export function WechatPanel(props: { api: Api }) {
           title: "插件更新、Python 改动都要重启 DSH 才生效",
           onClick: () => {
             const ok = window.confirm(
-              "重启 DSH？\n\n当前对话会中断，正在生成的内容可能丢失。\n重启后 DSH 会自动重新打开，桥接按设置自动启动。",
+              "重启 DSH？\n\n会强制关闭整个 DSH 进程（含所有窗口），正在生成的内容可能丢失。\n2 秒后自动重新打开，桥接按设置自动启动。",
             );
             if (!ok) return;
             setNotice({ kind: "success", text: "正在重启 DSH…" });
