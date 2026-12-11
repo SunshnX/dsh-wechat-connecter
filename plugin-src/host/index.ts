@@ -2020,30 +2020,40 @@ function apply(ctx: any, _config: unknown) {
           const batPath = join(dataDir, "restart.bat");
           const nodeLog = (msg: string) => {
             try {
-              appendFileSync(restartLog, `[${new Date().toLocaleString("zh-CN")}] node: ${msg}\n`, "utf8");
+              // 日志统一用 ASCII：cmd 的 echo 按系统代码页(GBK)写，
+              // Node 按 UTF-8 写，混在一起必然乱码。两边都用英文最省事。
+              const stamp = new Date().toISOString().replace("T", " ").slice(0, 19);
+              appendFileSync(restartLog, `[${stamp}] node: ${msg}\n`, "utf8");
             } catch {
               /* 日志写不进去也不影响重启 */
             }
           };
 
-          nodeLog(`准备重启 exe=${exe} name=${exeName}`);
+          nodeLog(`restart-request exe=${exe} name=${exeName}`);
 
           const exeDir = exe.replace(/[\\/][^\\/]+$/, "");
           // .bat 用 CRLF；内容保持纯 ASCII，避免代码页问题。
           const lines = [
             "@echo off",
             "ping -n 3 127.0.0.1 >nul",
-            `echo [%date% %time%] taskkill ${exeName}>>"${restartLog}"`,
+            `echo taskkill-start>>"${restartLog}"`,
             `taskkill /F /IM "${exeName}" >>"${restartLog}" 2>&1`,
-            "ping -n 2 127.0.0.1 >nul",
-            `echo [%date% %time%] start>>"${restartLog}"`,
-            `start "" /D "${exeDir}" "${exe}" >>"${restartLog}" 2>&1`,
+            // 多等几秒：taskkill 强杀后句柄/单实例 Mutex 的释放有延迟，
+            // 立刻 start 会被新实例的单实例锁挡回去，表现就是「杀掉了没再开」。
+            "ping -n 6 127.0.0.1 >nul",
+            `echo start-begin>>"${restartLog}"`,
+            // 不加重定向：start 继承重定向句柄时行为不稳定，正常也不会有输出。
+            `start "" /D "${exeDir}" "${exe}"`,
+            "ping -n 4 127.0.0.1 >nul",
+            // 验证：3 秒后进程在不在，起没起来一眼可见。
+            `tasklist /FI "IMAGENAME eq ${exeName}" >>"${restartLog}" 2>&1`,
+            "exit /b 0",
           ];
           try {
             writeFileSync(batPath, lines.join("\r\n"), "utf8");
-            nodeLog(`已写入 ${batPath}`);
+            nodeLog(`wrote-bat ${batPath}`);
           } catch (error) {
-            nodeLog(`写 bat 失败：${String(error)}`);
+            nodeLog(`write-bat-failed: ${String(error)}`);
             return fail("restart-failed", `写重启脚本失败：${String(error)}`);
           }
 
@@ -2057,9 +2067,9 @@ function apply(ctx: any, _config: unknown) {
             child.on("error", (err) => nodeLog(`spawn error: ${String(err)}`));
             child.on("exit", (code) => nodeLog(`bat 退出，code=${String(code)}`));
             child.unref();
-            nodeLog(`已启动 bat，pid=${String(child.pid)}`);
+            nodeLog(`spawned-bat pid=${String(child.pid)}`);
           } catch (error) {
-            nodeLog(`spawn 抛错：${String(error)}`);
+            nodeLog(`spawn-threw: ${String(error)}`);
             return fail("restart-failed", `重启脚本没起来：${String(error)}`);
           }
           return { ok: true, value: { scheduled: true, method: "external-cmd" } };
