@@ -164,9 +164,6 @@ export function buildTurnLore(config: WechatConnecterConfig, text: string): stri
     /* ignore */
   }
   if (parts.length === 0) return "";
-  return [
-    "---",
-    "（以下是系统补充的背景知识，仅你可见；自然理解即可，不要说「根据设定」「词库显示」这类话，也不要整段复述。）",
-    ...parts,
-  ].join("\n");
+  // 前言尽量短：这段每轮都会进上下文，长一句就是长期 token 成本。
+  return ["---", "（背景参考，仅你可见；自然理解即可，不要复述。）", ...parts].join("\n");
 }

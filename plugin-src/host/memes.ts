@@ -36,8 +36,10 @@ export interface MemeBook {
   path: string;
 }
 
-const MAX_ENTRIES = 3;
-const MAX_CHARS = 600;
+const MAX_ENTRIES = 2;
+const MAX_CHARS = 320;
+/** 少于这个字数的消息不查梗：像「啊？」「嗯」「哈哈」这种，查了只会白烧 token。 */
+const MIN_TEXT_CHARS = 4;
 
 /**
  * 日常口语词条不参与匹配。
@@ -49,6 +51,9 @@ const STOP_WORDS = new Set([
   "吃什么", "为什么", "怎么样", "怎么弄", "是不是", "有没有", "好不好", "行不行",
   "对不对", "要不要", "能不能", "什么时候", "在哪里", "是什么", "干嘛", "怎么办",
   "好的", "谢谢", "对不起", "没关系", "可以", "不行", "没事", "算了",
+  // 语气/应答类：这些在词库里也成条（"啊？"表示震惊），但日常聊天里几乎每句都有。
+  "啊？", "啊这", "嗯？", "哦", "额", "呃", "哈？", "真的吗", "是吗", "怎么了",
+  "在吗", "在不在", "哈哈哈", "笑死", "无语", "服了", "绝了",
 ]);
 
 /** 把条目名/别名整理成可匹配的小写候选（≥2 字、排除停用词）。 */
@@ -141,6 +146,7 @@ export function ensureMemeBookFile(file: string): void {
 export function matchMemes(book: MemeBook, text: string): MemeEntry[] {
   const hay = String(text ?? "").toLowerCase();
   if (!hay) return [];
+  if ([...hay].length < MIN_TEXT_CHARS) return [];
 
   // 优先用加载时预小写化的索引；没有（缓存未命中路径）就现场算一遍。
   const cached = bookCache.get(book.path);
@@ -176,9 +182,10 @@ export function renderMemes(entries: MemeEntry[], maxChars = MAX_CHARS): string 
   const parts: string[] = [];
   let used = 0;
   for (const e of entries) {
-    const lines = [`【梗】${e.title}：${e.summary}`];
-    if (e.usage) lines.push(`用法：${e.usage}`);
-    if (e.origin) lines.push(`出处：${e.origin}`);
+    const brief = (t: string, n: number) => ([...t].length > n ? `${[...t].slice(0, n).join("")}…` : t);
+    const lines = [`【梗】${e.title}：${brief(e.summary, 70)}`];
+    // 用法只留一句，出处直接不注入（summary 通常已含来源）。
+    if (e.usage) lines.push(`用法：${brief(e.usage, 40)}`);
     const block = lines.join("\n");
     if (used + block.length > maxChars) break;
     parts.push(block);

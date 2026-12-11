@@ -27,7 +27,7 @@ def _bring_foreground(wx, log=None):
             gui.bring_to_front()
         return ctypes.windll.user32.GetForegroundWindow() == hwnd
     except Exception as exc:  # noqa: BLE001
-        log("朋友圈前台切换异常：%s" % type(exc).__name__)
+        log("warn", "朋友圈前台切换异常：%s" % type(exc).__name__)
         return False
 
 
@@ -130,15 +130,15 @@ def _find_by_index(moment, db, target_id: str, log=None):
             and (not target_nick.strip("ㅤ ") or target_nick in name)
         ]
         if not matched:
-            log("朋友圈定位：UIA 里没找到「%s」" % tokens)
+            log("debug", "朋友圈定位：UIA 里没找到「%s」" % tokens)
             return None
         if len(matched) > 1:
             # 多条同特征（如多条「视频」）无法区分，宁可放弃也不误点。
-            log("朋友圈定位：「%s」匹配到 %s 条，无法区分，放弃" % (tokens, len(matched)))
+            log("debug", "朋友圈定位：「%s」匹配到 %s 条，无法区分，放弃" % (tokens, len(matched)))
             return "ambiguous"
         return matched[0]
     except Exception as exc:  # noqa: BLE001
-        log("朋友圈按索引定位异常：%s" % type(exc).__name__)
+        log("warn", "朋友圈按索引定位异常：%s" % type(exc).__name__)
         return None
 
 
@@ -161,7 +161,7 @@ def interact(db, publisher: str, keyword: str, action: str,
         # 互动前把微信拉到前台（UIA 点击必须落在微信窗口上）。
         _bring_foreground(wx, log)
         if not getattr(wx, "SwitchToMoments", lambda: False)():
-            log("朋友圈互动：未能打开朋友圈页")
+            log("warn", "朋友圈互动：未能打开朋友圈页")
             return "interaction_failed"
         _bring_foreground(wx, log)
 
@@ -198,7 +198,7 @@ def interact(db, publisher: str, keyword: str, action: str,
             except Exception:
                 expect_tokens = []
             if expect_tokens and not any(tok in name for tok in expect_tokens):
-                log("朋友圈核对失败：期望任一「%s」，实际「%s」" % (expect_tokens, name[:40]))
+                log("warn", "朋友圈核对失败：期望任一「%s」，实际「%s」" % (expect_tokens, name[:40]))
                 return "target_mismatch"
 
         if action == "like":
@@ -212,9 +212,9 @@ def interact(db, publisher: str, keyword: str, action: str,
 
         # WxResponse.success() 的 status 是中文「成功」，必须用 is_success。
         ok = resp if isinstance(resp, bool) else (getattr(resp, "is_success", False) is True)
-        log("朋友圈互动 %s：%s（%s）" % (action, "ok" if ok else "failed", getattr(resp, "message", "")))
+        log("info", "朋友圈互动 %s：%s（%s）" % (action, "ok" if ok else "failed", getattr(resp, "message", "")))
         return "ok" if ok else "interaction_failed"
     except Exception as exc:  # noqa: BLE001
         import traceback
-        log("朋友圈互动异常：%s | %s" % (type(exc).__name__, traceback.format_exc(limit=3)))
+        log("warn", "朋友圈互动异常：%s | %s" % (type(exc).__name__, traceback.format_exc(limit=3)))
         return "interaction_failed"

@@ -64,7 +64,15 @@ def emit(event: str, **payload) -> None:
     sys.stdout.flush()
 
 
-def log(level: str, text: str) -> None:
+def log(level: str, text: str | None = None) -> None:
+    """写一条日志。
+
+    兼容两种调用方式：新式 log("info", "消息")，以及模块内部沿用的
+    旧式 log("消息")（那些模块把 log 当单参数回调用）。少了这层兼容，
+    朋友圈互动会报 log() missing 1 required positional argument: 'text'。
+    """
+    if text is None:
+        level, text = "info", str(level)
     emit("log", level=level, text=str(text))
 
 
