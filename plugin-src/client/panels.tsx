@@ -1031,7 +1031,7 @@ export function WechatPanel(props: { api: Api }) {
       h(SettingRow, { title: "启用主动关心", desc: "没事时让模型主动找对方说句话，时机由规则判定、内容由模型自主决定", checked: config.care?.enabled ?? false, onChange: (v) => patch({ care: { ...config.care, enabled: v } } as any) }),
       h(SettingRow, {
         title: "搭话前看一眼朋友圈",
-        desc: "触发主动关心时先读最近几条朋友圈，让问候能落在具体的事上；读不到就按原样打招呼",
+        desc: "触发主动关心时读最新一条朋友圈，带发布时间；有配图会一起发给模型。读不到就按原样打招呼",
         checked: config.care?.readMoments !== false,
         onChange: (v) => patch({ care: { ...config.care, readMoments: v } } as any),
       }),

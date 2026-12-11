@@ -225,7 +225,7 @@ def main() -> int:
                 try:
                     from moments import list_moments
                     rid = cmd.get("requestId")
-                    data = list_moments(db, limit=int(cmd.get("limit", 20)))
+                    data = list_moments(db, limit=int(cmd.get("limit", 20)), with_media=bool(cmd.get("withMedia")))
                     emit("moments_result", requestId=rid, data=data)
                 except Exception as exc:  # noqa: BLE001
                     log("warn", f"读朋友圈失败：{exc}")

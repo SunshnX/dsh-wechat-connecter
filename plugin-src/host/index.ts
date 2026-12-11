@@ -500,6 +500,36 @@ function apply(ctx: any, _config: unknown) {
 
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+  /** Unix 秒 → `2026-12-11 18:30`，朋友圈时间。 */
+  function formatMomentTime(ts: number): string {
+    if (!ts) return "时间未知";
+    const d = new Date(ts * 1000);
+    const p = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
+  /**
+   * 下载朋友圈图片并转成 base64，供多模态消息使用。
+   * 只接受 image/*、限制 2MB、10 秒超时；任何失败都返回 null（退化为纯文字提问）。
+   */
+  async function fetchImageAsDataUrl(url: string): Promise<{ media_type: string; data: string } | null> {
+    try {
+      if (!/^https?:\/\//i.test(url)) return null;
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 10_000);
+      const res = await fetch(url, { signal: ac.signal });
+      clearTimeout(timer);
+      if (!res.ok) return null;
+      const type = String(res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+      if (!type.startsWith("image/")) return null;
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length === 0 || buf.length > 2 * 1024 * 1024) return null;
+      return { media_type: type, data: buf.toString("base64") };
+    } catch {
+      return null;
+    }
+  }
+
   /** 把一条回复按人设规则拆气泡、加打字延迟、逐条发送（微信消息与定时投递共用）。 */
   async function sendBubbles(peer: string, replyText: string, inboundText: string, tag = "回复") {
     const bubbles = humanizeReply(store.config, replyText, inboundText);
@@ -567,44 +597,61 @@ function apply(ctx: any, _config: unknown) {
         : `[主动搭话] 现在是 ${nowStamp}。这是主动关心对方的好时机。你可以选择发一句自然的问候或关心（结合你们最近的聊天），或决定暂不打扰（直接回复「(跳过)」即可）。问候语要符合当前时段（清晨/上午/午后/傍晚/深夜），不要出现时间错位的说法。`;
 
       // 顺手看一眼最近的朋友圈，让问候能落到具体的事上（可在设置里关）。
-      // 读失败不影响搭话本身，只是没有话题素材。
+      // 只取最新一条：说多了反而是背流水账。有图就把图一起带过去，模型能真的"看到"。
       let momentText = "";
+      let momentImage: { media_type: string; data: string } | null = null;
       if (
         store.config.care?.readMoments !== false
         && store.config.moments?.enabled !== false
         && bridge.status === "running"
       ) {
         try {
-          const want = Math.max(1, Math.min(10, Number(store.config.care?.readMomentsLimit ?? 3) || 3));
-          const evt = (await bridge.request({ type: "moments_list", limit: want + 6 }, 15_000)) as any;
+          const evt = (await bridge.request({ type: "moments_list", limit: 12, withMedia: true }, 20_000)) as any;
           const items = Array.isArray(evt?.data) ? evt.data : [];
           const hasBody = (m: any) => Boolean(String(m?.text || "").trim() || String(m?.mediaHint || "").trim());
-          const body = (m: any) => {
-            const text = String(m.text || "").replace(/\s+/g, " ").trim().slice(0, 50);
-            return text || `[${m.mediaHint || "图片或视频"}]`;
-          };
           const others = items.filter((m: any) => !m.own && hasBody(m));
-          // 优先取这个对端自己发的；识别不到就退化为整条时间线的最新几条。
           const own = displayName
             ? others.filter((m: any) => String(m.nickname || "").trim() === displayName)
             : [];
-          const picked = (own.length ? own : others).slice(0, want);
-          if (picked.length) {
-            momentText = `\n\n【最近的朋友圈】\n${picked.map((m: any) => `- ${m.nickname}：${body(m)}`).join("\n")}\n（有合适的话题可以自然提一句，别硬凑；不想提就忽略这段。）`;
+          const latest = (own.length ? own : others)[0] as any;
+          if (latest) {
+            const when = latest.create_time ? formatMomentTime(Number(latest.create_time)) : "时间未知";
+            const bodyText = String(latest.text || "").replace(/\s+/g, " ").trim().slice(0, 60)
+              || `[${latest.mediaHint || "图片或视频"}]`;
+            momentText = `\n\n【对方最新的朋友圈】\n${latest.nickname} · ${when}\n${bodyText}\n（想接话题就自然提一句，别硬凑；不想提就忽略这段。）`;
+
+            // 有图就取第一张发给模型（视频不取，太大）。
+            const firstUrl = String((latest.mediaUrls ?? [])[0] ?? "");
+            if (firstUrl) momentImage = await fetchImageAsDataUrl(firstUrl);
           }
-          log("debug", `主动搭话读取朋友圈：命中 ${picked.length} 条（时间线 ${items.length} 条）`);
+          log("debug", `主动搭话读取朋友圈：${latest ? `取到最新一条（${latest.nickname}）` : "没有可用动态"}${momentImage ? "，含 1 张图片" : ""}`);
         } catch (error) {
           log("debug", `主动搭话读取朋友圈失败：${String(error)}`);
         }
       }
       const finalPrompt = prompt + momentText;
-      await peerScope.run(peer, () => {
-        agent.followup({
-          id: randomUUID(),
-          role: "user",
-          content: [{ type: "text", text: finalPrompt }],
-          source: { kind: "user" },
-        });
+      await peerScope.run(peer, async () => {
+        // 带图的消息块格式依赖 DSH 版本；万一不吃这个格式，退回纯文字再发一次，
+        // 不能让「多发一张图」把整次主动搭话搞没。
+        const fire = (withImage: boolean) => {
+          const content: any[] = [{ type: "text", text: finalPrompt }];
+          if (withImage && momentImage) {
+            content.push({ type: "image", media_type: momentImage.media_type, data: momentImage.data });
+          }
+          agent.followup({
+            id: randomUUID(),
+            role: "user",
+            content,
+            source: { kind: "user" },
+          });
+        };
+        try {
+          fire(Boolean(momentImage));
+        } catch (error) {
+          if (!momentImage) throw error;
+          log("warn", `朋友圈图片没能随消息发出，改为纯文字：${String(error)}`);
+          fire(false);
+        }
         return withTimeout(agent.whenIdle(), 120_000);
       }).catch(() => {
         logger.warn(`[${name}] 主动搭话 ${peer} 等待超时，跳过`);
@@ -1948,13 +1995,26 @@ function apply(ctx: any, _config: unknown) {
           } catch {
             /* 停不掉也继续重启 */
           }
+          // 诊断信息先打出来：插件到底跑在主进程还是 worker/renderer，
+          // 直接决定能不能拿到 electron.app。
           let electronApp: any = null;
+          let diag = "";
           try {
-            electronApp = require("electron")?.app ?? null;
-          } catch {
-            electronApp = null;
+            const electron = require("electron");
+            electronApp = electron?.app ?? null;
+            diag = `electron keys=[${Object.keys(electron ?? {}).slice(0, 10).join(",")}] app=${electronApp ? "有" : "无"}`;
+          } catch (error) {
+            diag = `require('electron') 失败: ${String(error)}`;
           }
+          log(
+            "info",
+            `重启诊断：process.type=${(process as any).type ?? "未知"}，` +
+            `electron 版本=${process.versions.electron ?? "无"}，` +
+            `execPath=${process.execPath}，${diag}`,
+          );
+
           if (!electronApp?.relaunch || !electronApp?.exit) {
+            log("warn", "拿不到 electron.app，自动重启不可用");
             return fail(
               "restart-unavailable",
               "当前环境拿不到 Electron 的 app 对象，没法自动重启。请手动退出 DSH 再打开。",

@@ -84,7 +84,7 @@ def _media_tokens(row: dict) -> list[str]:
     return tokens
 
 
-def list_moments(db, limit: int = 20) -> list[dict]:
+def list_moments(db, limit: int = 20, with_media: bool = False) -> list[dict]:
     """读朋友圈时间线，只返回展示所需字段（不泄漏媒体路径/评论者 wxid）。"""
     from wechatauto import MomentDB
 
@@ -102,7 +102,7 @@ def list_moments(db, limit: int = 20) -> list[dict]:
     out = []
     for row in rows:
         imgs, vids = _media_lists(row)
-        out.append({
+        item = {
             "id": str(row.get("id") or row.get("tid") or "")[:120],
             "nickname": str(row.get("nickname") or "")[:120],
             "text": str(row.get("text") or "")[:6000],
@@ -113,7 +113,11 @@ def list_moments(db, limit: int = 20) -> list[dict]:
             "own": bool(self_wxid and str(row.get("username") or "") == self_wxid),
             "likedByMe": any(str((like or {}).get("username") or "") == self_wxid
                              for like in (row.get("likes") or []) if isinstance(like, dict)),
-        })
+        }
+        # 只有主动关心需要真的把图取下来，默认不带——read 工具不需要图片 URL。
+        if with_media and imgs:
+            item["mediaUrls"] = [str(x.get("url") or "") for x in imgs if str(x.get("url") or "")]
+        out.append(item)
     return out
 
 
