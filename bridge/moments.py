@@ -31,29 +31,56 @@ def _bring_foreground(wx, log=None):
         return False
 
 
-def _media_hint(row: dict) -> str:
+def _media_lists(row: dict) -> tuple[list, list]:
+    """取出图片/视频列表。
+
+    不同版本的 wechatauto 字段名不一致：新的是 images / videos，
+    旧的可能只有一个 media 列表，靠 type 区分（6 = 视频）。
+    纯图/纯视频动态正文为空，媒体信息取不到就等于「什么都没读到」，
+    所以这里把几种形态都兜住。
+    """
+    imgs = list(row.get("images") or row.get("image_list") or [])
+    vids = list(row.get("videos") or row.get("video_list") or [])
+    if not imgs and not vids:
+        media = row.get("media") or row.get("mediaList") or row.get("media_list") or []
+        if isinstance(media, (list, tuple)):
+            for item in media:
+                if not isinstance(item, dict):
+                    continue
+                kind = str(item.get("type") or item.get("media_type") or "")
+                url = str(item.get("url") or "").lower()
+                if kind in ("6", "2", "video") or any(ext in url for ext in (".mp4", ".mov", ".avi")):
+                    vids.append(item)
+                else:
+                    imgs.append(item)
+    return imgs, vids
+
+
+def _media_hint(row: dict, imgs: list | None = None, vids: list | None = None) -> str:
     """给纯媒体动态生成可读提示（UIA Name 里也有「包含N张图片/视频」）。"""
-    imgs = len(row.get("images") or [])
-    vids = len(row.get("videos") or [])
+    if imgs is None or vids is None:
+        imgs, vids = _media_lists(row)
     parts = []
     if imgs:
-        parts.append(f"包含{imgs}张图片")
+        parts.append(f"包含{len(imgs)}张图片")
     if vids:
-        parts.append("视频" if vids == 1 else f"包含{vids}个视频")
+        parts.append("视频" if len(vids) == 1 else f"包含{len(vids)}个视频")
+    if not parts and not str(row.get("text") or "").strip():
+        # 正文和媒体都没解析出来：至少告诉模型这是条纯媒体动态，别当成空内容。
+        parts.append("纯媒体动态（图片或视频，类型未识别）")
     return "、".join(parts)
 
 
 def _media_tokens(row: dict) -> list[str]:
     """给定位用的 UIA Name 特征（多值是「或」关系，取其一即可）。"""
-    imgs = len(row.get("images") or [])
-    vids = len(row.get("videos") or [])
+    imgs, vids = _media_lists(row)
     tokens = []
     if imgs:
-        tokens.append(f"包含{imgs}张图片")
-    if vids == 1:
+        tokens.append(f"包含{len(imgs)}张图片")
+    if len(vids) == 1:
         tokens.append("视频")
-    elif vids > 1:
-        tokens.append(f"包含{vids}个视频")
+    elif len(vids) > 1:
+        tokens.append(f"包含{len(vids)}个视频")
     return tokens
 
 
@@ -63,18 +90,31 @@ def list_moments(db, limit: int = 20) -> list[dict]:
 
     self_wxid = str(getattr(db, "wxid", "") or "")
     rows = MomentDB(db).get_moments(limit=max(1, min(50, int(limit or 20))))
-    return [{
-        "id": str(row.get("id") or row.get("tid") or "")[:120],
-        "nickname": str(row.get("nickname") or "")[:120],
-        "text": str(row.get("text") or "")[:6000],
-        "mediaHint": _media_hint(row),
-        "create_time": row.get("create_time") or 0,
-        "imageCount": len(row.get("images") or []),
-        "videoCount": len(row.get("videos") or []),
-        "own": bool(self_wxid and str(row.get("username") or "") == self_wxid),
-        "likedByMe": any(str((like or {}).get("username") or "") == self_wxid
-                         for like in (row.get("likes") or []) if isinstance(like, dict)),
-    } for row in rows]
+
+    # 诊断：遇到「正文空 + 媒体也空」的动态，把字段名打出来。
+    # 不同 wechatauto 版本的媒体字段可能叫别的名字，看这行就能确认。
+    for probe in rows[:5]:
+        p_imgs, p_vids = _media_lists(probe)
+        if not str(probe.get("text") or "").strip() and not p_imgs and not p_vids:
+            log("debug", "朋友圈纯媒体动态字段：%s" % ",".join(sorted(str(k) for k in probe.keys())))
+            break
+
+    out = []
+    for row in rows:
+        imgs, vids = _media_lists(row)
+        out.append({
+            "id": str(row.get("id") or row.get("tid") or "")[:120],
+            "nickname": str(row.get("nickname") or "")[:120],
+            "text": str(row.get("text") or "")[:6000],
+            "mediaHint": _media_hint(row, imgs, vids),
+            "imageCount": len(imgs),
+            "videoCount": len(vids),
+            "create_time": row.get("create_time") or 0,
+            "own": bool(self_wxid and str(row.get("username") or "") == self_wxid),
+            "likedByMe": any(str((like or {}).get("username") or "") == self_wxid
+                             for like in (row.get("likes") or []) if isinstance(like, dict)),
+        })
+    return out
 
 
 def _collect_uia_cells(moment, max_steps=45):
@@ -109,34 +149,60 @@ def _collect_uia_cells(moment, max_steps=45):
 
 
 def _find_by_index(moment, db, target_id: str, log=None):
-    """纯媒体动态定位：按 UIA 顺序 + 媒体特征匹配 DB 目标。"""
+    """纯媒体动态定位：按 UIA 顺序 + 媒体特征 / 发布者昵称匹配 DB 目标。
+
+    之前只靠「包含N张图片/视频」这种 UIA Name 文案定位，取不到就直接放弃，
+    于是纯图/纯视频动态一律点不上。现在分两级：
+    1) 媒体特征 + 昵称，唯一命中就用；
+    2) 媒体特征不可用时退化为「按昵称唯一匹配」，多条同名一律放弃，避免误点。
+    """
     log = log or (lambda *_a: None)
     try:
         from wechatauto import MomentDB
         db_posts = MomentDB(db).get_moments(limit=500)
         target = next((f for f in db_posts if str(f.get("id") or f.get("tid") or "") == str(target_id)), None)
         if target is None:
-            return None
-        target_nick = str(target.get("nickname") or "").strip()
-        tokens = _media_tokens(target)  # 如 ["包含1张图片"] 或 ["视频"]
-        if not tokens:
+            log("debug", "朋友圈定位：DB 里找不到 id %s" % target_id)
             return None
 
+        target_nick = str(target.get("nickname") or "").strip().strip("\u3164 ")
+        tokens = _media_tokens(target)
         cells = _collect_uia_cells(moment)
-        # 目标昵称 + 任一媒体特征匹配的 cell（空白昵称只匹配媒体特征）。
-        matched = [
-            it for name, it in cells
-            if any(tok in name for tok in tokens)
-            and (not target_nick.strip("ㅤ ") or target_nick in name)
-        ]
-        if not matched:
-            log("debug", "朋友圈定位：UIA 里没找到「%s」" % tokens)
+        if not cells:
+            log("warn", "朋友圈定位：UI 上没读到任何动态")
             return None
-        if len(matched) > 1:
-            # 多条同特征（如多条「视频」）无法区分，宁可放弃也不误点。
-            log("debug", "朋友圈定位：「%s」匹配到 %s 条，无法区分，放弃" % (tokens, len(matched)))
-            return "ambiguous"
-        return matched[0]
+
+        # 1) 媒体特征 + 昵称
+        if tokens:
+            matched = [
+                it for name, it in cells
+                if any(tok in name for tok in tokens) and (not target_nick or target_nick in name)
+            ]
+            if len(matched) == 1:
+                return matched[0]
+            if len(matched) > 1:
+                # 同特征多条：再用昵称收敛一次
+                if target_nick:
+                    narrowed = [
+                        it for it in matched
+                        if target_nick in (getattr(getattr(it, "control", None), "Name", "") or "")
+                    ]
+                    if len(narrowed) == 1:
+                        return narrowed[0]
+                log("debug", "朋友圈定位：「%s」匹配到 %s 条，无法区分，放弃" % (tokens, len(matched)))
+                return "ambiguous"
+            log("debug", "朋友圈定位：UIA 里没找到「%s」" % tokens)
+
+        # 2) 退化为昵称唯一匹配
+        if target_nick:
+            by_nick = [it for name, it in cells if target_nick in name]
+            if len(by_nick) == 1:
+                log("debug", "朋友圈定位：媒体特征不可用，按昵称「%s」唯一匹配" % target_nick)
+                return by_nick[0]
+            if len(by_nick) > 1:
+                log("debug", "朋友圈定位：昵称「%s」匹配到 %s 条，放弃" % (target_nick, len(by_nick)))
+                return "ambiguous"
+        return None
     except Exception as exc:  # noqa: BLE001
         log("warn", "朋友圈按索引定位异常：%s" % type(exc).__name__)
         return None
@@ -188,18 +254,28 @@ def interact(db, publisher: str, keyword: str, action: str,
             if keyword not in (getattr(item, "content", "") or ""):
                 return "target_mismatch"
         else:
-            # 纯媒体：核对 UIA Name 里的媒体特征（从 DB 目标算出）。
+            # 纯媒体：核对 UIA Name。
+            # 媒体特征（「包含N张图片」）依赖微信版本的文案，取不到很常见；
+            # 所以只要「媒体特征匹配」或「发布者昵称匹配」任一成立就放行，
+            # 两者都不成立才判定点错了。
             name = (getattr(getattr(item, "control", None), "Name", "") or "")
             try:
                 from wechatauto import MomentDB
                 target = next((f for f in MomentDB(db).get_moments(limit=200)
                                if str(f.get("id") or f.get("tid") or "") == str(moment_id)), None)
                 expect_tokens = _media_tokens(target) if target else []
+                publisher = str((target or {}).get("nickname") or "").strip().strip("\u3164 ")
             except Exception:
-                expect_tokens = []
-            if expect_tokens and not any(tok in name for tok in expect_tokens):
-                log("warn", "朋友圈核对失败：期望任一「%s」，实际「%s」" % (expect_tokens, name[:40]))
+                expect_tokens, publisher = [], ""
+
+            media_ok = bool(expect_tokens) and any(tok in name for tok in expect_tokens)
+            pub_ok = bool(publisher) and publisher in name
+            if (expect_tokens or publisher) and not (media_ok or pub_ok):
+                log("warn", "朋友圈核对失败：期望媒体「%s」或发布者「%s」，实际「%s」"
+                    % (expect_tokens, publisher, name[:40]))
                 return "target_mismatch"
+            if expect_tokens and not media_ok:
+                log("debug", "朋友圈核对：媒体特征未匹配，但发布者命中，继续互动")
 
         if action == "like":
             resp = moment.Like(item, cancel=False, max_retry=6)

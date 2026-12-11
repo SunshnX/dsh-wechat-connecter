@@ -66,13 +66,13 @@ export function installMomentsTools(ctx: any, deps: MomentsToolDeps) {
       if (evt.error) throw new Error(`读朋友圈失败：${evt.error}`);
       const moments = (evt.data ?? []) as any[];
       const lines = moments.map((m: any, i: number) => {
-        const meta = [
-          m.own ? "自己" : "",
-          m.likedByMe ? "已赞" : "未赞",
-          m.mediaHint || "",
-        ].filter(Boolean).join("、");
-        const text = (m.text || "").replace(/\s+/g, " ").slice(0, 120);
-        return `${i + 1}. [id:${m.id}] ${m.nickname}${meta ? `（${meta}）` : ""}：${text || "（纯媒体动态，无文字正文）"}`;
+        const meta = [m.own ? "自己" : "", m.likedByMe ? "已赞" : "未赞"].filter(Boolean).join("、");
+        const text = String(m.text || "").replace(/\s+/g, " ").trim().slice(0, 120);
+        // 媒体动态没有正文，用 [包含3张图片] 这种标记占位，别让模型以为是一条空动态。
+        const media = String(m.mediaHint || "").trim();
+        const body = text || (media ? `[${media}]` : "（无正文）");
+        const mediaTag = text && media ? `[${media}] ` : "";
+        return `${i + 1}. [id:${m.id}] ${m.nickname}${meta ? `（${meta}）` : ""}：${mediaTag}${body}`;
       });
       return {
         count: moments.length,
