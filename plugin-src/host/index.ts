@@ -9,7 +9,7 @@
 //   5. A management RPC surface drives the browser settings card.
 
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, existsSync, writeFileSync, copyFileSync, rmSync, createWriteStream } from "node:fs";
+import { mkdirSync, readFileSync, existsSync, writeFileSync, appendFileSync, copyFileSync, rmSync, createWriteStream } from "node:fs";
 import { pipeline } from "node:stream/promises";
 import { Readable } from "node:stream";
 import { createRequire } from "node:module";
@@ -2012,30 +2012,55 @@ function apply(ctx: any, _config: unknown) {
             );
           }
 
-          // 顺序：先留 2 秒把回包和日志发出去 → taskkill 整棵进程树 →
-          // 再等 1 秒让进程真正收尾 → 用原路径重新拉起。
-          // 延时用 ping 而不是 timeout：detached 进程没有 stdin，
-          // timeout 会报 "Input redirection is not supported" 直接不执行。
-          // 全过程写进 restart.log，万一起不来还有据可查。
+          // 为什么不直接 spawn("cmd.exe", ["/c", "..."])::
+          // Node 在 Windows 上会对参数做转义，含引号的长命令常被拼坏，
+          // 表现就是 spawn 成功但进程立刻退出、连日志都没写。
+          // 改为先写一个 .bat 到磁盘再执行，绕开命令行转义。
           const restartLog = join(dataDir, "restart.log");
-          const script =
-            `ping -n 3 127.0.0.1 >nul & ` +
-            `echo [%date% %time%] taskkill ${exeName} >> "${restartLog}" 2>&1 & ` +
-            `taskkill /F /IM "${exeName}" >> "${restartLog}" 2>&1 & ` +
-            `ping -n 2 127.0.0.1 >nul & ` +
-            `echo [%date% %time%] start ${exe} >> "${restartLog}" 2>&1 & ` +
-            `start "" /D "${exe.replace(/[\\/][^\\/]+$/, "")}" "${exe}" >> "${restartLog}" 2>&1`;
+          const batPath = join(dataDir, "restart.bat");
+          const nodeLog = (msg: string) => {
+            try {
+              appendFileSync(restartLog, `[${new Date().toLocaleString("zh-CN")}] node: ${msg}\n`, "utf8");
+            } catch {
+              /* 日志写不进去也不影响重启 */
+            }
+          };
+
+          nodeLog(`准备重启 exe=${exe} name=${exeName}`);
+
+          const exeDir = exe.replace(/[\\/][^\\/]+$/, "");
+          // .bat 用 CRLF；内容保持纯 ASCII，避免代码页问题。
+          const lines = [
+            "@echo off",
+            "ping -n 3 127.0.0.1 >nul",
+            `echo [%date% %time%] taskkill ${exeName}>>"${restartLog}"`,
+            `taskkill /F /IM "${exeName}" >>"${restartLog}" 2>&1`,
+            "ping -n 2 127.0.0.1 >nul",
+            `echo [%date% %time%] start>>"${restartLog}"`,
+            `start "" /D "${exeDir}" "${exe}" >>"${restartLog}" 2>&1`,
+          ];
           try {
-            const child = spawn("cmd.exe", ["/c", script], {
+            writeFileSync(batPath, lines.join("\r\n"), "utf8");
+            nodeLog(`已写入 ${batPath}`);
+          } catch (error) {
+            nodeLog(`写 bat 失败：${String(error)}`);
+            return fail("restart-failed", `写重启脚本失败：${String(error)}`);
+          }
+
+          try {
+            const child = spawn(`"${batPath}"`, [], {
               detached: true,
               stdio: "ignore",
               windowsHide: true,
+              shell: true,
             });
+            child.on("error", (err) => nodeLog(`spawn error: ${String(err)}`));
+            child.on("exit", (code) => nodeLog(`bat 退出，code=${String(code)}`));
             child.unref();
-            log("info", `重启命令已发出，日志见 ${restartLog}`);
+            nodeLog(`已启动 bat，pid=${String(child.pid)}`);
           } catch (error) {
-            log("warn", `重启命令启动失败：${String(error)}`);
-            return fail("restart-failed", `重启命令没起来：${String(error)}`);
+            nodeLog(`spawn 抛错：${String(error)}`);
+            return fail("restart-failed", `重启脚本没起来：${String(error)}`);
           }
           return { ok: true, value: { scheduled: true, method: "external-cmd" } };
         }
