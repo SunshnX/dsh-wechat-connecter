@@ -323,3 +323,33 @@ def interact(db, publisher: str, keyword: str, action: str,
         import traceback
         log("warn", "朋友圈互动异常：%s | %s" % (type(exc).__name__, traceback.format_exc(limit=3)))
         return "interaction_failed"
+
+
+def debug_moments(db, limit: int = 10) -> dict:
+    """诊断用：DB 总数 + 最近几条的字段名 + 处理后的动态列表。
+
+    字段名是排查「某版本 wechatauto 把媒体字段改名了」的关键线索，
+    所以这里把原始 row 的 key 一并返回。只给字段名和条目摘要，
+    不带媒体 URL、点赞者 wxid 这类敏感内容。
+    """
+    from wechatauto import MomentDB
+
+    mdb = MomentDB(db)
+    total = 0
+    try:
+        total = int(mdb.count())
+    except Exception:  # noqa: BLE001
+        total = 0
+
+    rows = []
+    try:
+        rows = mdb.get_moments(limit=max(1, min(30, int(limit or 10))))
+    except Exception:  # noqa: BLE001
+        rows = []
+
+    fields = sorted({str(k) for r in rows[:3] for k in r.keys()})
+    return {
+        "total": total,
+        "fields": fields,
+        "items": list_moments(db, limit=limit),
+    }

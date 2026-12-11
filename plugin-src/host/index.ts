@@ -1939,6 +1939,17 @@ function apply(ctx: any, _config: unknown) {
           }
           return { ok: true, value: { running: true, message: r.message } };
         }
+        // 朋友圈缓存预览（诊断用）：看本地 DB 里到底有什么、字段叫什么。
+        case "moments.preview": {
+          if (bridge.status !== "running") {
+            return fail("bridge-not-running", "微信桥接未运行，无法读取朋友圈缓存。");
+          }
+          const limit = Math.max(1, Math.min(30, Number(payload?.limit ?? 10) || 10));
+          const evt = (await bridge.request({ type: "moments_debug", limit }, 30_000)) as any;
+          if (!evt) return fail("timeout", "读取超时（桥接没有响应）。");
+          if (evt.error) return fail("moments-preview-failed", String(evt.error));
+          return { ok: true, value: evt.data ?? { total: 0, fields: [], items: [] } };
+        }
         case "care.test": {
           // 测试按钮：指定对端（或第一个绑定对端）强制触发一次搭话，绕过判定与记账。
           const requested = String(payload?.peer ?? "").trim();

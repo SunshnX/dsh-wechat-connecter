@@ -1,7 +1,7 @@
 // Browser half — combined management page (bridge + persona + model).
 
 import * as React from "react";
-import { Api, type Config, type LogLine, type ModelListResult, type SessionBinding, type WorkspaceInfo, type GraphNode, type GraphEdge, type LoreList } from "./api";
+import { Api, type Config, type LogLine, type ModelListResult, type SessionBinding, type WorkspaceInfo, type GraphNode, type GraphEdge, type LoreList, type MomentPreview } from "./api";
 import { MemoryGraph3D } from "./graph3d";
 
 const h = React.createElement;
@@ -203,6 +203,17 @@ function fmtTime(ms: number): string {
   return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
+/** Unix 秒 → `今天 14:23` / `12-09 22:10`，诊断列表用。 */
+function formatMomentTime(ts: number): string {
+  if (!ts) return "未知时间";
+  const d = new Date(ts * 1000);
+  const p = (n: number) => String(n).padStart(2, "0");
+  const now = new Date();
+  const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
+  return sameDay ? `今天 ${hm}` : `${p(d.getMonth() + 1)}-${p(d.getDate())} ${hm}`;
+}
+
 function firstLine(md: string): string {
   const line = (md ?? "").split("\n").find((l) => l.trim() && !l.trim().startsWith("#"));
   return line ? line.trim().slice(0, 60) : "";
@@ -254,6 +265,10 @@ export function WechatPanel(props: { api: Api }) {
     progress: { percent: number; phase: string; line: string; done: boolean } | null;
   }>({ downloading: false, progress: null });
   const [memesNotice, setMemesNotice] = React.useState<string | null>(null);
+  // 朋友圈缓存预览（诊断）
+  const [momentPreview, setMomentPreview] = React.useState<MomentPreview | null>(null);
+  const [momentPreviewLoading, setMomentPreviewLoading] = React.useState(false);
+  const [momentPreviewError, setMomentPreviewError] = React.useState<string | null>(null);
 
   // -- persona state --
   const [personaName, setPersonaName] = React.useState("");
@@ -446,6 +461,16 @@ export function WechatPanel(props: { api: Api }) {
         refreshLore();
       })
       .catch((err: any) => setPersonaError(String(err?.message ?? err ?? "保存失败")));
+  };
+
+  /** 读一次朋友圈缓存，用于诊断「读到了什么」。 */
+  const loadMomentPreview = () => {
+    setMomentPreviewError(null);
+    setMomentPreviewLoading(true);
+    api.momentsPreview(10)
+      .then((r) => setMomentPreview(r))
+      .catch((err: any) => setMomentPreviewError(String(err?.message ?? err ?? "读取失败")))
+      .finally(() => setMomentPreviewLoading(false));
   };
 
   /** 把某个文件载入编辑区。 */
@@ -867,7 +892,64 @@ export function WechatPanel(props: { api: Api }) {
           onChange: (e: any) => patch({ moments: { ...config.moments, readIntervalMin: Math.max(5, Number(e.target.value) || 5) } } as any),
         }),
       ),
-      h("p", { className: "wc-hint" }, "朋友圈还提供了 wechat_moments_read / like / comment 工具，模型可在对话中按需调用（如「看看朋友圈」「给老王的动态点个赞」）。"),
+      h("p", { className: "wc-hint" }, "朋友圈提供 wechat_moments_read / wechat_moments_comment 两个工具，模型可在对话里按需调用（如「看看朋友圈」「给老王那条评论一句」）。"),
+      h("div", { className: "wc-divider" }),
+      h(
+        "div",
+        { className: "wc-actions" },
+        h("span", { className: "wc-label" }, "缓存预览（诊断）"),
+        h("button", {
+          className: "wc-btn",
+          disabled: momentPreviewLoading,
+          onClick: loadMomentPreview,
+        }, momentPreviewLoading ? "读取中…" : "读取缓存"),
+        momentPreviewError ? h("span", { className: "wc-error" }, momentPreviewError) : null,
+      ),
+      !momentPreview && !momentPreviewError
+        ? h("p", { className: "wc-hint" },
+            "点「读取缓存」看看插件从微信本地库里读到了什么：总条数、原始字段名、每条的内容和媒体标记。" +
+            "排查「纯图/纯视频识别不出来」时先看这里——如果字段里没有 images/videos，" +
+            "说明这个 wechatauto 版本换了字段名。")
+        : null,
+      momentPreview
+        ? h(
+            "div",
+            null,
+            h("p", { className: "wc-hint" },
+              `本地库共 ${momentPreview.total} 条，下面是最近 ${momentPreview.items.length} 条。` +
+              (momentPreview.fields.length ? `原始字段：${momentPreview.fields.join(", ")}` : "")),
+            h(
+              "div",
+              { className: "wc-sessions" },
+              momentPreview.items.length === 0
+                ? h("p", { className: "wc-hint" }, "没读到任何动态（本地缓存为空，或在微信里还没加载过朋友圈）。")
+                : momentPreview.items.map((m) =>
+                    h(
+                      "div",
+                      { className: "wc-persona-card", key: m.id || m.nickname + m.create_time },
+                      h(
+                        "div",
+                        { className: "wc-persona-main" },
+                        h(
+                          "div",
+                          { className: "wc-persona-title" },
+                          h("span", { className: "wc-persona-name" }, m.nickname || "（无昵称）"),
+                          m.own ? h("span", { className: "wc-badge" }, "自己") : null,
+                          h("span", { className: "wc-key-state" }, formatMomentTime(m.create_time)),
+                        ),
+                        h("div", { className: "wc-persona-preview" },
+                          (m.text || "").trim()
+                            ? (m.text || "").replace(/\s+/g, " ").slice(0, 90)
+                            : (m.mediaHint ? `[${m.mediaHint}]` : "（无正文）")),
+                        h("div", { className: "wc-key-state", style: { marginTop: 2 } },
+                          `id:${m.id || "—"} · 图 ${m.imageCount} · 视频 ${m.videoCount}` +
+                          (m.mediaHint ? ` · ${m.mediaHint}` : "")),
+                      ),
+                    ),
+                  ),
+            ),
+          )
+        : null,
     ),
 
     // -- 更新（update tab）--

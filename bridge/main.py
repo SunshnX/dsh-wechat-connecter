@@ -230,6 +230,15 @@ def main() -> int:
                 except Exception as exc:  # noqa: BLE001
                     log("warn", f"读朋友圈失败：{exc}")
                     emit("moments_result", requestId=cmd.get("requestId"), data=[], error=str(exc)[:200])
+            elif cmd_type == "moments_debug":
+                try:
+                    from moments import debug_moments
+                    rid = cmd.get("requestId")
+                    data = debug_moments(db, limit=int(cmd.get("limit", 10)))
+                    emit("moments_debug_result", requestId=rid, data=data)
+                except Exception as exc:  # noqa: BLE001
+                    log("warn", f"朋友圈诊断失败：{exc}")
+                    emit("moments_debug_result", requestId=cmd.get("requestId"), data=None, error=str(exc)[:200])
             elif cmd_type == "accounts_list":
                 try:
                     from wechatauto.db import _find_account_dirs, auto_detect_db_dir

@@ -15,6 +15,26 @@ export interface LoreItem {
   keys?: number;
 }
 
+/** 朋友圈缓存预览（诊断用）。 */
+export interface MomentPreviewItem {
+  id: string;
+  nickname: string;
+  text: string;
+  mediaHint: string;
+  imageCount: number;
+  videoCount: number;
+  create_time: number;
+  own: boolean;
+  likedByMe?: boolean;
+}
+
+export interface MomentPreview {
+  total: number;
+  /** 最近几条动态的原始字段名，用于排查 wechatauto 版本差异。 */
+  fields: string[];
+  items: MomentPreviewItem[];
+}
+
 export interface LoreList {
   personas: LoreItem[];
   worldbooks: LoreItem[];
@@ -287,6 +307,11 @@ export class Api {
   }
   savePersona(name: string, content: string): Promise<Config["persona"]> {
     return this.call("persona.save", { name, content });
+  }
+
+  // -- 朋友圈 --
+  momentsPreview(limit = 10): Promise<MomentPreview> {
+    return this.call("moments.preview", { limit });
   }
 
   // -- 梗库 --
