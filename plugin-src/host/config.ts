@@ -130,6 +130,10 @@ export interface CareConfig {
   maxPerDay: number;
   /** 对方最近活跃多久内不打扰（分钟）。 */
   quietAfterMinutes: number;
+  /** 主动搭话前是否读一眼最近的朋友圈，让问候有具体话题。 */
+  readMoments: boolean;
+  /** 读几条朋友圈动态（1-10）。 */
+  readMomentsLimit: number;
   /** 白名单对端（wxid 或显示名）；空 = 所有已绑定对端。 */
   targets: string[];
 }
@@ -141,7 +145,6 @@ export interface MomentsConfig {
   /** 自动读取：定时读朋友圈，把新动态喂给模型自主决定点赞/评论。 */
   autoRead: boolean;
   /** 自动点赞：定时读朋友圈，对非自己的新动态自动点赞。 */
-  autoLike: boolean;
   /** 自动读取间隔（分钟）。 */
   readIntervalMin: number;
 }
@@ -233,8 +236,8 @@ export function defaultConfig(): WechatConnecterConfig {
       maxSeconds: 120,
     },
     memory: { enabled: true, inject: true, layered: true, scopeMode: "conversation", injectMaxChars: 8000, maxBytes: 1024 * 1024, order: 0.5 },
-    care: { enabled: false, windows: ["09:00-23:00"], everyMinutes: 90, jitterMinutes: 25, maxPerDay: 6, quietAfterMinutes: 20, targets: [] },
-    moments: { enabled: true, autoRead: false, autoLike: false, readIntervalMin: 30 },
+    care: { enabled: false, windows: ["09:00-23:00"], everyMinutes: 90, jitterMinutes: 25, maxPerDay: 6, quietAfterMinutes: 20, readMoments: true, readMomentsLimit: 3, targets: [] },
+    moments: { enabled: true, autoRead: false, readIntervalMin: 30 },
     private: {
       enabled: true,
       replyStrategy: "always",

@@ -113,12 +113,14 @@ export interface Config {
     jitterMinutes: number;
     maxPerDay: number;
     quietAfterMinutes: number;
+    /** 主动搭话前是否读最近的朋友圈当话题素材。 */
+    readMoments?: boolean;
+    readMomentsLimit?: number;
     targets: string[];
   };
   moments: {
     enabled: boolean;
     autoRead: boolean;
-    autoLike: boolean;
     readIntervalMin: number;
   };
   persona: {

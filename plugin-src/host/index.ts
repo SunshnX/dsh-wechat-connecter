@@ -98,17 +98,18 @@ const Config = z
         jitterMinutes: z.number().default(25),
         maxPerDay: z.number().default(6),
         quietAfterMinutes: z.number().default(20),
+        readMoments: z.boolean().default(true),
+        readMomentsLimit: z.number().default(3),
         targets: z.array(z.string()).default([]),
       })
-      .default({ enabled: false, windows: ["09:00-23:00"], everyMinutes: 90, jitterMinutes: 25, maxPerDay: 6, quietAfterMinutes: 20, targets: [] }),
+      .default({ enabled: false, windows: ["09:00-23:00"], everyMinutes: 90, jitterMinutes: 25, maxPerDay: 6, quietAfterMinutes: 20, readMoments: true, readMomentsLimit: 3, targets: [] }),
     moments: z
       .object({
         enabled: z.boolean().default(true),
         autoRead: z.boolean().default(false),
-        autoLike: z.boolean().default(false),
         readIntervalMin: z.number().default(30),
       })
-      .default({ enabled: true, autoRead: false, autoLike: false, readIntervalMin: 30 }),
+      .default({ enabled: true, autoRead: false, readIntervalMin: 30 }),
     private: z
       .object({
         enabled: z.boolean().default(true),
@@ -564,11 +565,44 @@ function apply(ctx: any, _config: unknown) {
       const prompt = peerType === "group"
         ? `[主动搭话] 现在是 ${nowStamp}。这是主动关心群聊的时机。你可以选择发一句自然的关心/问候，或决定暂不发言（直接回复「(跳过)」即可）。若决定发言，请发一条简短自然的群聊消息，问候语要符合当前时段。`
         : `[主动搭话] 现在是 ${nowStamp}。这是主动关心对方的好时机。你可以选择发一句自然的问候或关心（结合你们最近的聊天），或决定暂不打扰（直接回复「(跳过)」即可）。问候语要符合当前时段（清晨/上午/午后/傍晚/深夜），不要出现时间错位的说法。`;
+
+      // 顺手看一眼最近的朋友圈，让问候能落到具体的事上（可在设置里关）。
+      // 读失败不影响搭话本身，只是没有话题素材。
+      let momentText = "";
+      if (
+        store.config.care?.readMoments !== false
+        && store.config.moments?.enabled !== false
+        && bridge.status === "running"
+      ) {
+        try {
+          const want = Math.max(1, Math.min(10, Number(store.config.care?.readMomentsLimit ?? 3) || 3));
+          const evt = (await bridge.request({ type: "moments_list", limit: want + 6 }, 15_000)) as any;
+          const items = Array.isArray(evt?.data) ? evt.data : [];
+          const hasBody = (m: any) => Boolean(String(m?.text || "").trim() || String(m?.mediaHint || "").trim());
+          const body = (m: any) => {
+            const text = String(m.text || "").replace(/\s+/g, " ").trim().slice(0, 50);
+            return text || `[${m.mediaHint || "图片或视频"}]`;
+          };
+          const others = items.filter((m: any) => !m.own && hasBody(m));
+          // 优先取这个对端自己发的；识别不到就退化为整条时间线的最新几条。
+          const own = displayName
+            ? others.filter((m: any) => String(m.nickname || "").trim() === displayName)
+            : [];
+          const picked = (own.length ? own : others).slice(0, want);
+          if (picked.length) {
+            momentText = `\n\n【最近的朋友圈】\n${picked.map((m: any) => `- ${m.nickname}：${body(m)}`).join("\n")}\n（有合适的话题可以自然提一句，别硬凑；不想提就忽略这段。）`;
+          }
+          log("debug", `主动搭话读取朋友圈：命中 ${picked.length} 条（时间线 ${items.length} 条）`);
+        } catch (error) {
+          log("debug", `主动搭话读取朋友圈失败：${String(error)}`);
+        }
+      }
+      const finalPrompt = prompt + momentText;
       await peerScope.run(peer, () => {
         agent.followup({
           id: randomUUID(),
           role: "user",
-          content: [{ type: "text", text: prompt }],
+          content: [{ type: "text", text: finalPrompt }],
           source: { kind: "user" },
         });
         return withTimeout(agent.whenIdle(), 120_000);
@@ -681,8 +715,8 @@ function apply(ctx: any, _config: unknown) {
   }
 
   // -- 朋友圈自动循环 --------------------------------------------------------
-  // 总开关开启时，按 readIntervalMin 定时读朋友圈；autoLike 自动点赞新动态，
-  // autoRead 把新动态喂给模型自主决定点赞/评论。
+  // 总开关开启时，按 readIntervalMin 定时读朋友圈，
+  // autoRead 把新动态喂给模型自主决定要不要评论。
   const momentsSeenIds = new Set<string>();
   let momentsBaseline = false; // 首次运行只建基线，不触发
   let momentsTimer: NodeJS.Timeout | null = null;
@@ -696,7 +730,7 @@ function apply(ctx: any, _config: unknown) {
     if (momentsTimer) clearInterval(momentsTimer);
     momentsTimer = null;
     if (!store.config.moments?.enabled) return;
-    if (!store.config.moments.autoRead && !store.config.moments.autoLike) return;
+    if (!store.config.moments.autoRead) return;
     const ms = momentsIntervalMs();
     momentsTimer = setInterval(() => { void momentsTick(); }, ms);
     // 启动后稍等再做第一次。
@@ -707,7 +741,7 @@ function apply(ctx: any, _config: unknown) {
     try {
       const cfg = store.config.moments;
       if (!cfg?.enabled) return;
-      if (!cfg.autoRead && !cfg.autoLike) return;
+      if (!cfg.autoRead) return;
       if (bridge.status !== "running") return;
 
       const evt = (await bridge.request({ type: "moments_list", limit: 30 })) as any;
@@ -726,25 +760,7 @@ function apply(ctx: any, _config: unknown) {
 
       if (!newItems.length) return;
 
-      // 自动点赞：非自己的新动态直接点赞（不经模型）。
-      if (cfg.autoLike) {
-        for (const m of newItems) {
-          if (m.own || m.likedByMe) continue;
-          const likeEvt = (await bridge.request({
-            type: "moments_interact",
-            publisher: String(m.nickname ?? ""),
-            keyword: String(m.text || "").slice(0, 20),
-            momentId: String(m.id ?? ""),
-            action: "like",
-            content: "",
-          }, 60_000)) as any;
-          if (likeEvt && String(likeEvt.interaction) === "ok") {
-            logger.info(`[${name}] 自动点赞朋友圈：${m.nickname}`);
-          }
-        }
-      }
-
-      // 自动读取：把新动态喂给模型，模型自主决定评论/点赞。
+      // 自动读取：把新动态喂给模型，模型自主决定要不要评论。
       if (cfg.autoRead) {
         const lines = newItems.map((m) =>
           `[id:${m.id}] ${m.nickname}：${String(m.text || "").slice(0, 80) || (m.mediaHint || "（纯媒体动态）")}`
@@ -758,7 +774,7 @@ function apply(ctx: any, _config: unknown) {
           agent.followup({
             id: randomUUID(),
             role: "user",
-            content: [{ type: "text", text: `[朋友圈动态] 以下好友发了新动态：\n${lines}\n\n你可以用 wechat_moments_like / wechat_moments_comment 点赞或评论（发布者昵称 + 正文片段定位）。若不合适，忽略即可。` }],
+            content: [{ type: "text", text: `[朋友圈动态] 以下好友发了新动态：\n${lines}\n\n如果想评论，用 wechat_moments_comment（发布者昵称 + 正文片段定位）。不想理会就忽略。` }],
             source: { kind: "user" },
           });
           return withTimeout(agent.whenIdle(), 120_000);

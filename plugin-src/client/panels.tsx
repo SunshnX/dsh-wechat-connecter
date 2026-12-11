@@ -854,8 +854,7 @@ export function WechatPanel(props: { api: Api }) {
       { className: "wc-card" },
       h("div", { className: "wc-card-title" }, "朋友圈"),
       h(SettingRow, { title: "启用朋友圈功能", desc: "总开关：关闭后朋友圈工具与自动循环都不生效", checked: config.moments?.enabled ?? true, onChange: (v) => patch({ moments: { ...config.moments, enabled: v } } as any) }),
-      h(SettingRow, { title: "自动读取", desc: "定时读朋友圈，把新动态喂给模型，由其自主决定点赞/评论", checked: config.moments?.autoRead ?? false, onChange: (v) => patch({ moments: { ...config.moments, autoRead: v } } as any) }),
-      h(SettingRow, { title: "自动点赞", desc: "读到非自己的新动态自动点赞（不经模型）", checked: config.moments?.autoLike ?? false, onChange: (v) => patch({ moments: { ...config.moments, autoLike: v } } as any) }),
+      h(SettingRow, { title: "自动读取", desc: "定时读朋友圈，把新动态喂给模型，由其自主决定要不要评论", checked: config.moments?.autoRead ?? false, onChange: (v) => patch({ moments: { ...config.moments, autoRead: v } } as any) }),
       h(
         "div",
         { className: "wc-field" },
@@ -934,6 +933,12 @@ export function WechatPanel(props: { api: Api }) {
       { className: "wc-card" },
       h("div", { className: "wc-card-title" }, "主动关心（care）"),
       h(SettingRow, { title: "启用主动关心", desc: "没事时让模型主动找对方说句话，时机由规则判定、内容由模型自主决定", checked: config.care?.enabled ?? false, onChange: (v) => patch({ care: { ...config.care, enabled: v } } as any) }),
+      h(SettingRow, {
+        title: "搭话前看一眼朋友圈",
+        desc: "触发主动关心时先读最近几条朋友圈，让问候能落在具体的事上；读不到就按原样打招呼",
+        checked: config.care?.readMoments !== false,
+        onChange: (v) => patch({ care: { ...config.care, readMoments: v } } as any),
+      }),
       h(
         "div",
         { className: "wc-row" },
