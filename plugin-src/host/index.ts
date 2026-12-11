@@ -2035,18 +2035,29 @@ function apply(ctx: any, _config: unknown) {
           // .bat 用 CRLF；内容保持纯 ASCII，避免代码页问题。
           const lines = [
             "@echo off",
+            // 每步都带时间戳和 errorlevel，出问题能一眼看出停在哪。
+            `echo [%time%] begin>>"${restartLog}"`,
             "ping -n 3 127.0.0.1 >nul",
-            `echo taskkill-start>>"${restartLog}"`,
+            `echo [%time%] taskkill-before>>"${restartLog}"`,
             `taskkill /F /IM "${exeName}" >>"${restartLog}" 2>&1`,
-            // 多等几秒：taskkill 强杀后句柄/单实例 Mutex 的释放有延迟，
-            // 立刻 start 会被新实例的单实例锁挡回去，表现就是「杀掉了没再开」。
+            `echo [%time%] taskkill-after code=%errorlevel%>>"${restartLog}"`,
+            // 等 5 秒：强杀后单实例 Mutex / 句柄释放要时间，太急会被新实例自己挡回去。
             "ping -n 6 127.0.0.1 >nul",
-            `echo start-begin>>"${restartLog}"`,
-            // 不加重定向：start 继承重定向句柄时行为不稳定，正常也不会有输出。
-            `start "" /D "${exeDir}" "${exe}"`,
-            "ping -n 4 127.0.0.1 >nul",
-            // 验证：3 秒后进程在不在，起没起来一眼可见。
+            // 先切到 DSH 目录：explorer 起出来的进程会继承当前工作目录，
+            // 不在安装目录时 Electron 可能找不到自己的资源。
+            `cd /d "${exeDir}"`,
+            `echo [%time%] launch-before cwd=%cd%>>"${restartLog}"`,
+            // 关键：用 explorer 拉起，而不是 start。
+            // 我们这个 bat 是 DSH 的子进程，很可能还在 DSH 的 Job Object 里；
+            // 用 start 起的新进程会继承同一个 Job，旧 Job 一关就跟着死，
+            // 表现就是「拉起来了但立刻消失」。explorer.exe 是独立进程，起出来的
+            // DSH 不在这个 Job 里，父进程也变成了 explorer。
+            `explorer.exe "${exe}"`,
+            `echo [%time%] launch-after>>"${restartLog}"`,
+            "ping -n 6 127.0.0.1 >nul",
+            `echo [%time%] alive-check>>"${restartLog}"`,
             `tasklist /FI "IMAGENAME eq ${exeName}" >>"${restartLog}" 2>&1`,
+            `echo [%time%] done>>"${restartLog}"`,
             "exit /b 0",
           ];
           try {
