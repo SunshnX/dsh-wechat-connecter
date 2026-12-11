@@ -114,7 +114,10 @@ export function installMomentsTools(ctx: any, deps: MomentsToolDeps) {
         const msgs: Record<string, string> = {
           target_not_found: "没找到那条动态（昵称或正文片段不匹配）",
           target_mismatch: "定位到的动态与目标不符，已放弃（避免点错）",
-          target_ambiguous: "有多个相似动态无法区分（如多条纯视频），为避免点错已放弃；请改用有文字的动态或指定更独特的特征",
+          target_ambiguous:
+            "这条动态与其他同特征动态（比如同一个人连发的几条纯视频）无法区分，为避免点错已放弃。" +
+            "可以先在微信里把朋友圈往下翻一屏让它加载更多，再重试；" +
+            "或者改用 read 返回的其他 id；如果这条本身带文字，直接用正文片段更稳。",
           interaction_failed: "互动执行失败（可能微信没在前台）",
         };
         throw new Error(msgs[result] ?? `互动失败：${result}`);
@@ -155,7 +158,8 @@ export function installMomentsTools(ctx: any, deps: MomentsToolDeps) {
         const msgs: Record<string, string> = {
           target_not_found: "没找到那条动态",
           target_mismatch: "定位到的动态与目标不符，已放弃",
-          target_ambiguous: "有多个相似动态无法区分，为避免点错已放弃",
+          target_ambiguous:
+            "这条动态与其他同特征动态无法区分，为避免点错已放弃。可先把朋友圈往下翻一屏再重试，或改用带正文的动态。",
           interaction_failed: "评论执行失败（可能微信没在前台）",
         };
         throw new Error(msgs[result] ?? `评论失败：${result}`);

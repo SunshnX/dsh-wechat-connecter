@@ -118,33 +118,48 @@ def list_moments(db, limit: int = 20) -> list[dict]:
 
 
 def _collect_uia_cells(moment, max_steps=45):
-    """小步滚动，按 UIA 出现顺序收集所有动态 cell（用 Name 去重）。"""
+    """小步滚动，按 UIA 出现顺序收集所有动态 cell。
+
+    去重方式很关键：不能按 Name 去重。同一个人连发两条纯视频时，
+    两条 cell 的 Name 完全一样（都可能只有「视频」二字），按 Name 去重会把
+    第二条直接丢掉，于是「多条纯视频无法区分」——明明只有一条，却被判成多条。
+
+    这里改为「按相邻两屏的重叠部分跳过」：上一屏的尾部与这一屏的开头对齐后，
+    只取新增的部分。这样重名的 cell 会各自保留，滚动时也不会重复收集。
+    """
     import time
+
     cells = []
     moment._scroll_to_top()
     time.sleep(0.5)
+    prev_names: list[str] = []
     stagnant = 0
-    last_top = None
+
     for _ in range(max_steps):
         vis = moment._read_visible_items(refresh=True) or []
-        for it in vis:
+        names = [(getattr(getattr(it, "control", None), "Name", "") or "").strip() for it in vis]
+
+        # 找上一屏尾部与当前屏开头的最长重合，跳过它。
+        overlap = 0
+        for k in range(min(len(prev_names), len(names)), 0, -1):
+            if prev_names[-k:] == names[:k]:
+                overlap = k
+                break
+
+        for it, name in list(zip(vis, names))[overlap:]:
             c = getattr(it, "control", None)
-            if c is None:
-                continue
-            name = (c.Name or "").strip()
-            if not name:
-                continue
-            if any((x[0] or "").strip() == name for x in cells):
+            if c is None or not name:
                 continue
             cells.append((name, it))
-        # 卡死：连续多屏最后一条 cell 不变就停。
-        top_name = cells[-1][0] if cells else ""
-        stagnant = stagnant + 1 if top_name == last_top else 0
-        last_top = top_name
-        if stagnant >= 4:
+
+        # 屏内容没变说明已经滚不动了。
+        stagnant = stagnant + 1 if names == prev_names else 0
+        prev_names = names
+        if stagnant >= 3:
             break
         moment._scroll(delta=-120, times=2)
         time.sleep(0.2)
+
     return cells
 
 
@@ -181,15 +196,29 @@ def _find_by_index(moment, db, target_id: str, log=None):
             if len(matched) == 1:
                 return matched[0]
             if len(matched) > 1:
-                # 同特征多条：再用昵称收敛一次
+                # 同一发布者可能连发多条同类型动态（比如三条纯视频）。
+                # DB 按 tid 倒序、UIA 也按时间倒序，两个列表顺序一致，
+                # 只要候选数与该发布者同类型动态数相等，就能按序号对上。
                 if target_nick:
-                    narrowed = [
-                        it for it in matched
-                        if target_nick in (getattr(getattr(it, "control", None), "Name", "") or "")
+                    def _nick_of(f):
+                        return str(f.get("nickname") or "").strip().strip("\u3164 ")
+
+                    def _id_of(f):
+                        return str(f.get("id") or f.get("tid") or "")
+
+                    same_kind_db = [
+                        f for f in db_posts
+                        if _nick_of(f) == target_nick and set(_media_tokens(f)) == set(tokens)
                     ]
-                    if len(narrowed) == 1:
-                        return narrowed[0]
-                log("debug", "朋友圈定位：「%s」匹配到 %s 条，无法区分，放弃" % (tokens, len(matched)))
+                    idx = next((i for i, f in enumerate(same_kind_db) if _id_of(f) == str(target_id)), -1)
+                    if idx >= 0 and len(matched) == len(same_kind_db):
+                        log("debug", "朋友圈定位：该发布者第 %s 条同类型动态，按顺序对齐" % (idx + 1))
+                        return matched[idx]
+                    log("debug",
+                        "朋友圈定位：候选 %s 条 / DB 同类型 %s 条，数量对不上，放弃"
+                        % (len(matched), len(same_kind_db)))
+                else:
+                    log("debug", "朋友圈定位：「%s」匹配到 %s 条且无发布者，放弃" % (tokens, len(matched)))
                 return "ambiguous"
             log("debug", "朋友圈定位：UIA 里没找到「%s」" % tokens)
 
