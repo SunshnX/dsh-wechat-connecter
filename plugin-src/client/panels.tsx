@@ -543,6 +543,20 @@ export function WechatPanel(props: { api: Api }) {
         { className: "wc-actions" },
         h("button", { className: "wc-btn wc-btn-primary", disabled: busy || status === "running" || status === "starting", onClick: () => run(() => api.start()) }, "启动桥接"),
         h("button", { className: "wc-btn", disabled: busy || status === "stopped", onClick: () => run(() => api.stop()) }, "停止桥接"),
+        h("button", {
+          className: "wc-btn wc-btn-danger",
+          disabled: busy,
+          title: "插件更新、Python 改动都要重启 DSH 才生效",
+          onClick: () => {
+            const ok = window.confirm(
+              "重启 DSH？\n\n当前对话会中断，正在生成的内容可能丢失。\n重启后 DSH 会自动重新打开，桥接按设置自动启动。",
+            );
+            if (!ok) return;
+            setNotice({ kind: "success", text: "正在重启 DSH…" });
+            // 重启会让连接断开，这里把 reject 吞掉，避免弹一堆红色报错。
+            void api.restartApp().catch(() => undefined);
+          },
+        }, "重启 DSH"),
         h("button", { className: "wc-btn", disabled: busy || depsInstalling, onClick: () => run(() => api.checkDeps().then(setDepsInfo)) }, "检查依赖"),
         h("button", { className: "wc-btn", disabled: busy || depsInstalling, onClick: () => run(() => api.installDeps()) }, depsInstalling ? "安装中…" : "安装依赖"),
         depsInfo?.importError

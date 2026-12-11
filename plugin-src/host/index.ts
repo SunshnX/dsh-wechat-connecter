@@ -1939,6 +1939,39 @@ function apply(ctx: any, _config: unknown) {
           }
           return { ok: true, value: { running: true, message: r.message } };
         }
+        // 重启 DSH：插件和 Python 的改动都要重启才生效，省得用户手动退。
+        // 原理与 DSH 自身的「重启」一致：app.relaunch() + app.exit(0)。
+        case "app.restart": {
+          // 先把桥接停掉，避免 DSH 退出后留下孤立的 Python 子进程。
+          try {
+            bridge.stop();
+          } catch {
+            /* 停不掉也继续重启 */
+          }
+          let electronApp: any = null;
+          try {
+            electronApp = require("electron")?.app ?? null;
+          } catch {
+            electronApp = null;
+          }
+          if (!electronApp?.relaunch || !electronApp?.exit) {
+            return fail(
+              "restart-unavailable",
+              "当前环境拿不到 Electron 的 app 对象，没法自动重启。请手动退出 DSH 再打开。",
+            );
+          }
+          log("warn", "收到重启指令，DSH 将在 1 秒后退出并重新启动");
+          // 留一点时间把 RPC 回包和这条日志送出去，再退出。
+          setTimeout(() => {
+            try {
+              electronApp.relaunch();
+              electronApp.exit(0);
+            } catch (error) {
+              logger.warn(`[${name}] 重启 DSH 失败: ${String(error)}`);
+            }
+          }, 1000);
+          return { ok: true, value: { scheduled: true } };
+        }
         // 朋友圈缓存预览（诊断用）：看本地 DB 里到底有什么、字段叫什么。
         case "moments.preview": {
           if (bridge.status !== "running") {
