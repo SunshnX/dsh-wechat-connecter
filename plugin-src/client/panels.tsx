@@ -259,6 +259,11 @@ export function WechatPanel(props: { api: Api }) {
   const [voiceNotice, setVoiceNotice] = React.useState<string | null>(null);
   // API Key 输入框的本地缓冲：服务端不回传明文，只有用户新输入时才发出去。
   const [voiceKeyInput, setVoiceKeyInput] = React.useState("");
+  // Agent 预设列表（DSH 0.3+；切到人设页时拉一次）
+  const [presetInfo, setPresetInfo] = React.useState<{
+    available: boolean;
+    presets: Array<{ id: string; name: string; description?: string; broken?: boolean }>;
+  } | null>(null);
   // 词库下载状态（进度由 status 轮询带回）
   const [memesStatus, setMemesStatus] = React.useState<{
     downloading: boolean;
@@ -377,6 +382,12 @@ export function WechatPanel(props: { api: Api }) {
   React.useEffect(() => {
     if (activeTab === "persona") refreshLore();
   }, [activeTab, refreshLore]);
+  React.useEffect(() => {
+    if (activeTab !== "persona" || presetInfo) return;
+    api.agentPresets()
+      .then((r) => setPresetInfo(r))
+      .catch(() => setPresetInfo({ available: false, presets: [] }));
+  }, [activeTab, presetInfo, api]);
 
   if (!config) return h("div", { className: "wc-root" }, h("p", { className: "wc-hint" }, "加载中…"));
 
@@ -1426,6 +1437,35 @@ export function WechatPanel(props: { api: Api }) {
           )
         : null,
       h("p", { className: "wc-hint" }, "键是梗名，值里写 summary（释义）/ aliases（别名）/ usage（怎么接）/ origin（出处）。词条名建议 ≥2 字，单字梗请补别名（如「典」加「典中典 / 太典了」），否则容易误中「字典」这类词。改完下一轮生效。"),
+      h("div", { className: "wc-divider" }),
+      h(
+        "div",
+        { className: "wc-field" },
+        h("span", { className: "wc-label" }, "新建会话的 Agent 预设"),
+        presetInfo && !presetInfo.available
+          ? h("span", { className: "wc-hint" }, "当前 DSH 没有 agentPresets 服务（需要 0.3.0+），此项不生效")
+          : h(
+              "select",
+              {
+                className: "wc-input",
+                value: config.agentPreset ?? "",
+                onChange: (e: any) => patch({ agentPreset: e.target.value } as any),
+              },
+              h("option", { value: "" }, "不指定（默认）"),
+              (presetInfo?.presets ?? []).map((p) =>
+                h(
+                  "option",
+                  { key: p.id, value: p.id, disabled: p.broken },
+                  `${p.name && p.name !== p.id ? `${p.name}（${p.id}）` : p.id}${p.broken ? " [不可用]" : ""}`,
+                ),
+              ),
+            ),
+      ),
+      h(
+        "p",
+        { className: "wc-hint" },
+        "插件自动新建会话时挂载这个 Agent 预设（如「聊天模式」）。只影响之后新建的会话；选「不指定」则不挂任何预设。",
+      ),
     ),
     activeTab === "bridge" && h(
       "div",

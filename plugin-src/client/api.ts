@@ -75,6 +75,8 @@ export interface Config {
   botName: string;
   account: string;
   model: { provider: string; model: string };
+  /** 插件为微信会话新建 agent 时挂载的 Agent 预设 id（DSH 0.3+）；空=不挂。 */
+  agentPreset?: string;
   workspace: string;
   scheduledDelivery: boolean;
   autoRenameTitle: boolean;
@@ -312,6 +314,14 @@ export class Api {
   // -- 朋友圈 --
   momentsPreview(limit = 10): Promise<MomentPreview> {
     return this.call("moments.preview", { limit });
+  }
+
+  /** 可用 Agent 预设（DSH 0.3+ agentPresets 服务）。旧版返回 available:false。 */
+  agentPresets(): Promise<{
+    available: boolean;
+    presets: Array<{ id: string; name: string; description?: string; order?: number; broken?: boolean }>;
+  }> {
+    return this.call("agentPresets.list");
   }
 
   // -- 梗库 --

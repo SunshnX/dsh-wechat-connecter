@@ -50,6 +50,7 @@ const Config = z
     pollInterval: z.number().default(0.5),
     botName: z.string().default(""),
     account: z.string().default(""),
+    agentPreset: z.string().default(""),
     workspace: z.string().default(""),
     scheduledDelivery: z.boolean().default(true),
     autoRenameTitle: z.boolean().default(true),
@@ -394,8 +395,28 @@ function apply(ctx: any, _config: unknown) {
     }
   }
 
-  const setup = (agentCtx: any) => {
+  const setup = async (agentCtx: any) => {
     // 这个回调只在 agent 创建/恢复时跑一次，任何异常都不能影响 agent 本身。
+
+    // -- 先挂载配置的 Agent 预设（DSH 0.3+）--
+    // 要在人设覆盖之前：聊天模式等预设会注册 complete 的人设段，
+    // 必须在其之后再注册同名 complete:false 那段，才能接管系统提示词。
+    const presetId = String((store.config as any).agentPreset ?? "").trim();
+    if (presetId) {
+      try {
+        const presets = (ctx as any).get?.("agentPresets");
+        if (presets?.mount) {
+          const mounted = await presets.mount(agentCtx, presetId);
+          log("info", `已为会话挂载 Agent 预设：${mounted?.id ?? presetId}`);
+        } else {
+          log("warn", `配置了 Agent 预设「${presetId}」，但当前 DSH 没有 agentPresets 服务（需 0.3+），已忽略`);
+        }
+      } catch (error) {
+        logger.warn(`[${name}] 挂载 Agent 预设「${presetId}」失败: ${String(error)}`);
+        log("warn", `挂载 Agent 预设「${presetId}」失败：${String(error)}`);
+      }
+    }
+
     const found = findSystemPrompt(agentCtx);
     if (!found) {
       logger.warn(`[${name}] systemPrompt 服务不可用，跳过人设/世界书注入`);
@@ -1946,6 +1967,29 @@ function apply(ctx: any, _config: unknown) {
               default: defaultWorkspaceDir,
             },
           };
+        }
+        // 可用 Agent 预设列表（DSH 0.3+ agentPresets 服务），设置页下拉用。
+        case "agentPresets.list": {
+          try {
+            const presets = (ctx as any).get?.("agentPresets");
+            if (!presets?.list) return { ok: true, value: { available: false, presets: [] } };
+            const rows = await presets.list();
+            return {
+              ok: true,
+              value: {
+                available: true,
+                presets: (rows ?? []).map((p: any) => ({
+                  id: String(p?.id ?? ""),
+                  name: String(p?.name ?? p?.id ?? ""),
+                  description: String(p?.description ?? ""),
+                  order: p?.order ?? 0,
+                  broken: Boolean(p?.broken),
+                })),
+              },
+            };
+          } catch (error) {
+            return { ok: true, value: { available: false, presets: [], error: String(error) } };
+          }
         }
         // -- 人设 / 世界书 / 梗库（全部走独立文件，config.json 只存 active 名字）--
         case "lore.list": {

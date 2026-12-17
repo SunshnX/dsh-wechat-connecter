@@ -166,6 +166,8 @@ export interface WechatConnecterConfig {
   account: string;
   /** 模型路由：空 = 跟随默认模型。 */
   model: ModelConfig;
+  /** 插件自动新建会话时挂载的 Agent 预设 id（DSH 0.3+，如 "chat"）；空 = 不挂。 */
+  agentPreset: string;
   /**
    * 自定义工作区目录（绝对路径）：微信对端新建会话的 cwd，agent 的文件/命令
    * 都在这个目录下执行。空 = 使用默认目录（$DSH_HOME/dsh-wechat-connecter/workspace）。
@@ -222,6 +224,7 @@ export function defaultConfig(): WechatConnecterConfig {
     botName: "",
     account: "",
     model: { provider: "", model: "" },
+    agentPreset: "",
     workspace: "",
     scheduledDelivery: true,
     autoRenameTitle: true,
