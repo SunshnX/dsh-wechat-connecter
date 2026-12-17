@@ -28,7 +28,7 @@ import { countMemes, loadMemeBook } from "./memes";
 import { humanizeReply, shouldReply } from "./reply";
 import { BridgeProcess, type InboundMessage, type LogLine } from "./bridge";
 import { checkDeps, installDeps, resolvePython, diagnosePywin32, repairPywin32, type DepsProgress } from "./deps";
-import { resolveDshCli, findReleaseAsset, downloadTgz, installTgz, currentProfile, profileDir, repairDanglingTgzDeps } from "./updater";
+import { resolveDshCli, findReleaseAsset, findLatestRelease, compareVersions, type UpdateChannel, downloadTgz, installTgz, currentProfile, profileDir, repairDanglingTgzDeps } from "./updater";
 import { installMemory } from "./memory";
 import { maskSecret } from "./secrets";
 import { installMomentsTools } from "./moments-tools";
@@ -1300,12 +1300,14 @@ function apply(ctx: any, _config: unknown) {
     const rawCommand = String(msg.content ?? "").trim();
     // 容忍「@机器人 /update」这种带 @ 前缀的写法。
     const asCommand = rawCommand.replace(/^@\S+\s+/, "").trim();
-    if (/^\/(update|updata)\s*$/i.test(asCommand)) {
+    // 允许带通道参数：/update stable（正式版）、/update dev（开发版，默认）。
+    const cmdMatch = /^\/(update|updata)(?:\s+(\S+))?\s*$/i.exec(asCommand);
+    if (cmdMatch) {
       const allowed = peerType === "contact"
         || Boolean(msg.isAt)
         || Boolean(store.config.botName && rawCommand.includes(store.config.botName));
       if (allowed) {
-        void handleUpdateCommand(peer, peerType, msg, asCommand);
+        void handleUpdateCommand(peer, peerType, msg, asCommand, cmdMatch[2]);
         return;
       }
       log("debug", `群聊里收到更新指令但未 @ 机器人，已忽略（${peer}）`);
@@ -1500,15 +1502,26 @@ function apply(ctx: any, _config: unknown) {
     return { ok: true, message: "桥接已停止。" };
   }
 
+  /** 归一化更新通道：stable=正式版，prerelease=开发版（默认，包含预发布）。 */
+  function normalizeUpdateChannel(value: unknown): UpdateChannel {
+    const s = String(value ?? "").trim().toLowerCase();
+    if (["stable", "release", "正式版", "正式", "稳定版"].includes(s)) return "stable";
+    return "prerelease";
+  }
+  const channelLabel = (channel: UpdateChannel) => (channel === "stable" ? "正式版" : "开发版");
+
   /**
-   * 启动「立即更新」：面板按钮和微信 /updata 指令共用这一条路径。
+   * 启动「立即更新」：面板按钮和微信 /update 指令共用这一条路径。
+   * channel：stable=正式版 / prerelease=开发版。
    * 返回是否已启动；下载安装本身在后台跑，进度写 updateProgress。
    */
-  async function startUpdate(): Promise<{ started: boolean; message: string }> {
+  async function startUpdate(channelValue?: unknown): Promise<{ started: boolean; message: string }> {
     if (updating) return { started: true, message: "更新进行中，请稍候…" };
-    let check: { hasUpdate?: boolean; latestVersion?: string | null; message?: string } = {};
+    const channel = normalizeUpdateChannel(channelValue);
+    const label = channelLabel(channel);
+    let check: { hasUpdate?: boolean; latestVersion?: string | null; tag?: string; message?: string } = {};
     try {
-      check = await checkForUpdate(store.config.github.repo);
+      check = await checkForUpdate(store.config.github.repo, channel);
     } catch (error) {
       return { started: false, message: `检查更新失败：${String(error)}` };
     }
@@ -1520,12 +1533,13 @@ function apply(ctx: any, _config: unknown) {
       return { started: false, message: "未找到 DSH 命令行工具（dsh.cmd），无法自动更新。请手动安装。" };
     }
     const target = check.latestVersion;
+    const tag = check.tag || `v${target}`;
     updating = true;
     updateResult = null;
     updateProgress = { percent: 0, phase: "检查更新", line: "", done: false };
     void (async () => {
       try {
-        log("info", `[${name}] 开始更新到 ${target}…`);
+        log("info", `[${name}] 开始更新到 ${target}（${label}）…`);
         // 先自愈：profile 里若有指向已删除 tgz 的悬空依赖，pnpm 会直接 ENOENT
         // 导致任何插件都装不上。这里提前摘掉并备份。
         const repair = repairDanglingTgzDeps(profileDir());
@@ -1533,8 +1547,8 @@ function apply(ctx: any, _config: unknown) {
           log("warn", `[${name}] 已清理悬空的本地依赖：${repair.removed.join(", ")}（备份 ${repair.backup}）`);
         }
         updateProgress = { percent: 6, phase: "获取安装包信息", line: "", done: false };
-        const asset = await findReleaseAsset(store.config.github.repo, `v${target}`);
-        if (!asset) throw new Error("release 里找不到 dsh-wechat-connecter-*.tgz 安装包");
+        const asset = await findReleaseAsset(store.config.github.repo, tag);
+        if (!asset) throw new Error(`release ${tag} 里找不到 dsh-wechat-connecter-*.tgz 安装包`);
         updateProgress = { percent: 10, phase: "下载安装包", line: asset.assetName, done: false };
         const tgz = await downloadTgz(asset.downloadUrl, asset.assetName, (fraction, received, total) => {
           // 下载占总进度的 10% ~ 55%。
@@ -1565,7 +1579,7 @@ function apply(ctx: any, _config: unknown) {
         updateProgress = { percent: 100, phase: result.ok ? "完成" : "失败", line: "", done: true };
         updateResult = {
           ok: result.ok,
-          message: result.ok ? `已更新到 ${target}，请重启 DSH 生效。` : `安装失败：${result.message}`,
+          message: result.ok ? `已更新到 ${target}（${label}），请重启 DSH 生效。` : `安装失败：${result.message}`,
         };
         log("info", `[${name}] ${updateResult.message}`);
       } catch (error) {
@@ -1576,16 +1590,17 @@ function apply(ctx: any, _config: unknown) {
         updating = false;
       }
     })();
-    return { started: true, message: `正在更新到 ${target}…` };
+    return { started: true, message: `正在更新到 ${target}（${label}）…` };
   }
 
   /**
    * 微信 /update 指令：只执行更新，**不投递给模型**（不产生对话轮次、不烧 token）。
    * 更新完成后把结果发回微信（DSH 只是换了磁盘文件，进程不重启，所以能发出去）。
+   * channelArg 可省略：/update 默认开发版，/update stable 更新正式版。
    */
-  async function handleUpdateCommand(peer: string, peerType: PeerType, msg: InboundMessage, command: string) {
+  async function handleUpdateCommand(peer: string, peerType: PeerType, msg: InboundMessage, command: string, channelArg?: string) {
     log("info", `收到更新指令（${peer}）：${command}（直接执行，不经过模型）`);
-    const started = await startUpdate();
+    const started = await startUpdate(channelArg);
     try {
       await sendBubbles(peer, started.message, "", "更新");
     } catch (error) {
@@ -2159,16 +2174,17 @@ function apply(ctx: any, _config: unknown) {
           return { ok: true, value: sessionMap.list() };
         }
         case "update.check": {
-          const value = await checkForUpdate(store.config.github.repo);
+          const value = await checkForUpdate(store.config.github.repo, payload?.channel);
           return { ok: true, value };
         }
         case "update.install": {
-          const r = await startUpdate();
+          const channel = normalizeUpdateChannel(payload?.channel);
+          const r = await startUpdate(channel);
           // 已是最新 / 找不到 CLI / 检查失败都算「没启动」，带原因回前端。
           if (!r.started && !/更新进行中/.test(r.message)) {
             return fail("update-not-started", r.message);
           }
-          return { ok: true, value: { running: true, message: r.message } };
+          return { ok: true, value: { running: true, message: r.message, channel } };
         }
         // 朋友圈缓存预览（诊断用）：看本地 DB 里到底有什么、字段叫什么。
         case "moments.preview": {
@@ -2256,24 +2272,35 @@ function apply(ctx: any, _config: unknown) {
     return { groups, current, selected: store.config.model };
   }
 
-  async function checkForUpdate(repo: string) {
+  async function checkForUpdate(repo: string, channelValue?: unknown) {
     const version = PLUGIN_VERSION;
+    const channel = normalizeUpdateChannel(channelValue);
+    const label = channel === "stable" ? "正式版" : "开发版";
     if (!repo || !repo.includes("/")) {
-      return { repo, currentVersion: version, latestVersion: null, hasUpdate: false, message: "未配置 GitHub 仓库。" };
+      return { repo, channel, currentVersion: version, latestVersion: null, hasUpdate: false, message: "未配置 GitHub 仓库。" };
     }
     try {
-      const res = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
-        headers: { Accept: "application/vnd.github+json", "User-Agent": "dsh-wechat-connecter" },
-      });
-      if (!res.ok) {
-        return { repo, currentVersion: version, latestVersion: null, hasUpdate: false, message: `GitHub API ${res.status}` };
+      const release = await findLatestRelease(repo, channel);
+      if (!release) {
+        return {
+          repo, channel, currentVersion: version, latestVersion: null, hasUpdate: false,
+          message: channel === "stable" ? "仓库里还没有正式版发布。" : "仓库里还没有可用的发布。",
+        };
       }
-      const data = (await res.json()) as { tag_name?: string; html_url?: string };
-      const latest = String(data.tag_name ?? "").replace(/^v/, "");
-      const hasUpdate = Boolean(latest) && latest !== version;
-      return { repo, currentVersion: version, latestVersion: latest || null, hasUpdate, url: data.html_url, message: hasUpdate ? `发现新版本 ${latest}` : "已是最新版本。" };
+      const latest = release.version;
+      const cmp = compareVersions(latest, version);
+      const hasUpdate = cmp > 0;
+      const message = hasUpdate
+        ? `发现新${label} ${latest}`
+        : cmp === 0
+          ? `已是最新${label}（${latest}）。`
+          : `${label}最新为 ${latest}，低于当前 ${version}（不会自动降级）。`;
+      return {
+        repo, channel, tag: release.tag, currentVersion: version, latestVersion: latest,
+        latestPrerelease: release.prerelease, hasUpdate, url: release.url, message,
+      };
     } catch (error) {
-      return { repo, currentVersion: version, latestVersion: null, hasUpdate: false, message: String(error) };
+      return { repo, channel, currentVersion: version, latestVersion: null, hasUpdate: false, message: String(error) };
     }
   }
 

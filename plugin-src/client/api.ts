@@ -195,10 +195,15 @@ export interface GraphEdge {
   kind: string;
 }
 
+export type UpdateChannel = "stable" | "prerelease";
+
 export interface UpdateCheckResult {
   repo: string;
+  channel?: UpdateChannel;
+  tag?: string;
   currentVersion: string;
   latestVersion: string | null;
+  latestPrerelease?: boolean;
   hasUpdate: boolean;
   url?: string;
   message: string;
@@ -363,11 +368,11 @@ export class Api {
   clearMemory(peer: string): Promise<SessionBinding[]> {
     return this.call("sessions.clearMemory", { peer });
   }
-  checkUpdate(): Promise<UpdateCheckResult> {
-    return this.call("update.check");
+  checkUpdate(channel: UpdateChannel = "prerelease"): Promise<UpdateCheckResult> {
+    return this.call("update.check", { channel });
   }
-  installUpdate(): Promise<{ running?: boolean; message?: string }> {
-    return this.call("update.install");
+  installUpdate(channel: UpdateChannel = "prerelease"): Promise<{ running?: boolean; message?: string; channel?: UpdateChannel }> {
+    return this.call("update.install", { channel });
   }
   listModels(): Promise<ModelListResult> {
     return this.call("model.list");

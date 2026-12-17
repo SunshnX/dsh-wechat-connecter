@@ -1,7 +1,7 @@
 // Browser half — combined management page (bridge + persona + model).
 
 import * as React from "react";
-import { Api, type Config, type LogLine, type ModelListResult, type SessionBinding, type WorkspaceInfo, type GraphNode, type GraphEdge, type LoreList, type MomentPreview } from "./api";
+import { Api, type Config, type LogLine, type ModelListResult, type SessionBinding, type WorkspaceInfo, type GraphNode, type GraphEdge, type LoreList, type MomentPreview, type UpdateChannel } from "./api";
 import { MemoryGraph3D } from "./graph3d";
 
 const h = React.createElement;
@@ -237,6 +237,8 @@ export function WechatPanel(props: { api: Api }) {
   const [depsInstalling, setDepsInstalling] = React.useState(false);
   const [depsInfo, setDepsInfo] = React.useState<any>(null);
   const [updateResult, setUpdateResult] = React.useState<any>(null);
+  // 更新通道：stable=正式版（只取非预发布），prerelease=开发版（含预发布，默认）。
+  const [updateChannel, setUpdateChannel] = React.useState<UpdateChannel>("prerelease");
   const [updating, setUpdating] = React.useState(false);
   const [updateProgress, setUpdateProgress] = React.useState<{ percent: number; phase: string; line: string; done: boolean } | null>(null);
   const [updateNotice, setUpdateNotice] = React.useState<{ ok: boolean; message: string } | null>(null);
@@ -978,15 +980,45 @@ export function WechatPanel(props: { api: Api }) {
           className: "wc-link",
         }, `github.com/${config.github?.repo || "SunshnX/dsh-wechat-connecter"}`),
       ),
+      // 更新通道选择：正式版 / 开发版。
+      h(
+        "div",
+        { className: "wc-row" },
+        h("span", { className: "wc-setting-title" }, "更新通道"),
+        h(
+          "div",
+          { className: "wc-seg" },
+          ([["stable", "正式版"], ["prerelease", "开发版"]] as const).map(([key, label]) =>
+            h("button", {
+              key,
+              type: "button",
+              className: `wc-seg-item${updateChannel === key ? " wc-seg-active" : ""}`,
+              disabled: busy || updating,
+              onClick: () => {
+                if (updateChannel === key) return;
+                setUpdateChannel(key);
+                setUpdateResult(null);
+                setUpdateNotice(null);
+              },
+            }, label)
+          ),
+        ),
+        h("span", { className: "wc-hint" },
+          updateChannel === "stable" ? "正式版：只更新标记为非预发布的版本" : "开发版：包含预发布的最新版本"),
+      ),
       h(
         "div",
         { className: "wc-actions" },
-        h("button", { className: "wc-btn", disabled: busy || updating, onClick: () => run(() => api.checkUpdate().then((r) => setUpdateResult(r))) }, "检查更新"),
+        h("button", {
+          className: "wc-btn",
+          disabled: busy || updating,
+          onClick: () => run(() => api.checkUpdate(updateChannel).then((r) => setUpdateResult(r))),
+        }, "检查更新"),
         h("button", {
           className: "wc-btn wc-btn-primary",
           disabled: busy || updating,
-          onClick: () => { setUpdateProgress(null); run(() => api.installUpdate()); },
-        }, updating ? "更新中…" : "立即更新"),
+          onClick: () => { setUpdateProgress(null); run(() => api.installUpdate(updateChannel)); },
+        }, updating ? "更新中…" : `更新${updateChannel === "stable" ? "正式版" : "开发版"}`),
         updateResult ? h("span", { className: updateResult.hasUpdate ? "wc-error" : "wc-success" }, updateResult.message) : null,
       ),
       // 进度条：下载阶段按字节推进，安装阶段按 CLI 输出推进。
@@ -1012,12 +1044,14 @@ export function WechatPanel(props: { api: Api }) {
           )
         : null,
       updateResult
-        ? h("p", { className: "wc-hint" }, `当前 ${updateResult.currentVersion} ｜ 最新 ${updateResult.latestVersion ?? "—"}${updateResult.url ? ` ｜ ${updateResult.url}` : ""}`)
+        ? h("p", { className: "wc-hint" },
+            `当前 ${updateResult.currentVersion} ｜ ${(updateResult.channel ?? updateChannel) === "stable" ? "正式版" : "开发版"}最新 ${updateResult.latestVersion ?? "—"}${updateResult.url ? ` ｜ ${updateResult.url}` : ""}`)
         : null,
       updateNotice
         ? h("p", { className: updateNotice.ok ? "wc-success" : "wc-error" }, updateNotice.message)
         : null,
-      h("p", { className: "wc-hint" }, "「立即更新」会自动下载并安装最新版安装包到当前 DSH profile；装完需彻底退出并重开 DSH 生效。"),
+      h("p", { className: "wc-hint" },
+        `「更新${updateChannel === "stable" ? "正式版" : "开发版"}」会自动下载并安装对应通道的最新安装包到当前 DSH profile；装完需彻底退出并重开 DSH 生效。微信里发 /update 默认更新开发版，/update stable 更新正式版。`),
     ),
 
     // -- 主动关心（active tab）--

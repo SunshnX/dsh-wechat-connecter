@@ -16,6 +16,100 @@ export interface UpdateInfo {
   downloadUrl: string;
 }
 
+/** 更新通道：stable=正式版（非 prerelease），prerelease=开发版（含预发布的最新发布）。 */
+export type UpdateChannel = "stable" | "prerelease";
+
+export interface ReleaseInfo {
+  repo: string;
+  tag: string;
+  version: string;
+  url: string;
+  prerelease: boolean;
+  assetName: string;
+  downloadUrl: string;
+}
+
+const GITHUB_HEADERS = {
+  Accept: "application/vnd.github+json",
+  "User-Agent": "dsh-wechat-connecter",
+};
+
+/** 比较两个版本号（x.y.z 或 x.y.z-pre.1）；a>b 返回 1，相等 0，a<b 返回 -1。 */
+export function compareVersions(a: string, b: string): number {
+  const parse = (raw: string) => {
+    const s = String(raw ?? "").trim().replace(/^v/i, "");
+    const dash = s.indexOf("-");
+    const core = dash >= 0 ? s.slice(0, dash) : s;
+    const pre = dash >= 0 ? s.slice(dash + 1) : "";
+    const nums = core.split(".").map((part) => {
+      const m = /^\d+/.exec(part.trim());
+      return m ? Number(m[0]) : 0;
+    });
+    return { nums, pre };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.nums.length, pb.nums.length, 3);
+  for (let i = 0; i < len; i++) {
+    const x = pa.nums[i] ?? 0;
+    const y = pb.nums[i] ?? 0;
+    if (x !== y) return x < y ? -1 : 1;
+  }
+  if (pa.pre === pb.pre) return 0;
+  // 同核心版本号：有预发布后缀的低于正式版（1.0.0 > 1.0.0-rc.1）。
+  if (!pa.pre) return 1;
+  if (!pb.pre) return -1;
+  return pa.pre < pb.pre ? -1 : 1;
+}
+
+/**
+ * 按更新通道找最新 release。
+ * - stable：最新的正式版（prerelease=false）；
+ * - prerelease：最新的发布，包含预发布（开发版）。
+ *
+ * 找不到（没有对应类型的 release，或 release 里没有 tgz 资产）返回 null；
+ * HTTP 失败直接抛错，让上层拿到状态码。
+ */
+export async function findLatestRelease(repo: string, channel: UpdateChannel): Promise<ReleaseInfo | null> {
+  const res = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=30`, { headers: GITHUB_HEADERS });
+  if (!res.ok) throw new Error(`GitHub API ${res.status}`);
+  const list = (await res.json()) as Array<{
+    tag_name?: string;
+    html_url?: string;
+    prerelease?: boolean;
+    draft?: boolean;
+    assets?: Array<{ name: string; browser_download_url: string }>;
+  }>;
+  const releases = (Array.isArray(list) ? list : []).filter(
+    (r) => r && !r.draft && typeof r.tag_name === "string" && r.tag_name.length > 0,
+  );
+  let picked = channel === "stable" ? releases.find((r) => !r.prerelease) : releases[0];
+  if (!picked && channel === "stable") {
+    // 最近 30 条都被预发布占满时，退回 /releases/latest（GitHub 只返回正式版）。
+    try {
+      const latest = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, { headers: GITHUB_HEADERS });
+      if (latest.ok) {
+        const d = (await latest.json()) as { tag_name?: string; html_url?: string; draft?: boolean; prerelease?: boolean; assets?: Array<{ name: string; browser_download_url: string }> };
+        if (d && !d.draft && !d.prerelease && d.tag_name) picked = d;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  if (!picked) return null;
+  const asset = (picked.assets ?? []).find((a) => /^dsh-wechat-connecter-.*\.tgz$/.test(a.name));
+  if (!asset) return null;
+  return {
+    repo,
+    tag: picked.tag_name as string,
+    version: String(picked.tag_name).replace(/^v/, ""),
+    url: picked.html_url ?? "",
+    prerelease: Boolean(picked.prerelease),
+    assetName: asset.name,
+    downloadUrl: asset.browser_download_url,
+  };
+}
+
 /** 找 DSH CLI：优先 process.execPath 同级的 resources/runtime/cli/bin/dsh.cmd。 */
 export function resolveDshCli(execPath: string): string | null {
   const candidates = [
