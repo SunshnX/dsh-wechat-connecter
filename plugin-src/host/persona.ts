@@ -104,7 +104,11 @@ export function activeWorldbookEntries(config: WechatConnecterConfig) {
  * PERSONA_PREFIX_SECTION 对齐。用这个名字注册会让我们的微信人设占据
  * 系统提示词最顶端的第一优先级位置，排在工具/策略/上下文之前。
  */
-export const PERSONA_SECTION_NAME = "deployment:persona-prefix";
+// 不再占用 DSH 内置的 deployment:persona-prefix 槽位。
+// DSH 0.3 起自身通过 dsh-persona（预设/全局挂载）注册同名槽，同 scope 下
+// 「最后注册者生效」—— 谁后挂谁覆盖，结果就是我们的微信人设被顶掉。
+// 换成独立段名，互不覆盖；order 0 仍排在工具/策略等内置段之前。
+export const PERSONA_SECTION_NAME = "wechat-persona";
 export const PERSONA_SECTION_ORDER = 0;
 export const WORLD_SECTION_NAME = "wechat-worldbook";
 export const WORLD_SECTION_ORDER = 1;

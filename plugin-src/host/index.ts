@@ -259,29 +259,42 @@ function apply(ctx: any, _config: unknown) {
   // -- agent creation / resume ---------------------------------------------
   // 人设注入是第一优先级：在任何其他逻辑之前执行，且完全异常隔离——
   // 即便人设解析/注册出错，也只告警，绝不抛错拖垮 agent 的创建/恢复。
+  /** 从 agentCtx / 顶层 ctx 找 systemPrompt 服务（DSH 0.3 起可能只在其中一处可用）。 */
+  function findSystemPrompt(agentCtx?: any): { sp: any; from: string } | null {
+    const sources: Array<[string, () => any]> = [
+      ["agentCtx.systemPrompt", () => agentCtx?.systemPrompt],
+      ["agentCtx.get(systemPrompt)", () => agentCtx?.get?.("systemPrompt")],
+      ["ctx.get(systemPrompt)", () => ctx.get?.("systemPrompt")],
+      ["ctx.systemPrompt", () => (ctx as any).systemPrompt],
+    ];
+    for (const [from, pick] of sources) {
+      try {
+        const sp = pick();
+        if (sp && typeof sp.section === "function") return { sp, from };
+      } catch {
+        /* 换下一个来源 */
+      }
+    }
+    return null;
+  }
+
   const setup = (agentCtx: any) => {
     // 这个回调只在 agent 创建/恢复时跑一次，任何异常都不能影响 agent 本身。
-    const sp = agentCtx?.systemPrompt ?? agentCtx?.get?.("systemPrompt");
-    if (!sp || typeof sp.section !== "function") {
+    const found = findSystemPrompt(agentCtx);
+    if (!found) {
       logger.warn(`[${name}] systemPrompt 服务不可用，跳过人设/世界书注入`);
       return;
     }
+    const { sp, from } = found;
 
-    // -- 人设：占用 DSH 的人设专用槽位（deployment:persona-prefix, order=0）--
+    // -- 人设：独立段名（wechat-persona，order=0），排在工具/策略段之前 --
     try {
       const text = activePersonaText(store.config);
       if (text) {
-        try {
-          sp.section({ name: PERSONA_SECTION_NAME, order: PERSONA_SECTION_ORDER, text, interpolate: false });
-        } catch (prefixError) {
-          // 槽位可能已被部署人设占用，回退到独立名字，仍尽量靠前。
-          logger.warn(`[${name}] 人设专用槽位注册失败，回退独立槽位: ${String(prefixError)}`);
-          try {
-            sp.section({ name: "wechat-persona", order: 1, text, interpolate: false });
-          } catch (fallbackError) {
-            logger.warn(`[${name}] 人设回退槽位也失败: ${String(fallbackError)}`);
-          }
-        }
+        sp.section({ name: PERSONA_SECTION_NAME, order: PERSONA_SECTION_ORDER, text, interpolate: false });
+        log("info", `人设已注入（${text.length} 字，段 ${PERSONA_SECTION_NAME}，来源 ${from}）`);
+      } else {
+        log("info", "人设未注入：没有激活的人设（persona.active 为空）");
       }
     } catch (error) {
       logger.warn(`[${name}] 人设注入异常（已隔离）: ${String(error)}`);
@@ -290,7 +303,10 @@ function apply(ctx: any, _config: unknown) {
     // -- 世界书：只注入「无关键词」的常驻条目；关键词条目在每轮消息里按需拼接 --
     try {
       const wb = worldbookSection(store.config);
-      if (wb) sp.section(wb);
+      if (wb) {
+        sp.section(wb);
+        log("info", `世界书常驻条目已注入（段 ${wb.name}）`);
+      }
     } catch (error) {
       logger.warn(`[${name}] 世界书注入异常（已隔离）: ${String(error)}`);
     }
