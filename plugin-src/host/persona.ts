@@ -108,7 +108,7 @@ export function activeWorldbookEntries(config: WechatConnecterConfig) {
 // DSH 0.3 起自身通过 dsh-persona（预设/全局挂载）注册同名槽，同 scope 下
 // 「最后注册者生效」—— 谁后挂谁覆盖，结果就是我们的微信人设被顶掉。
 // 换成独立段名，互不覆盖；order 0 仍排在工具/策略等内置段之前。
-export const PERSONA_SECTION_NAME = "wechat-persona";
+export const PERSONA_SECTION_NAME = "deployment:persona-prefix";
 export const PERSONA_SECTION_ORDER = 0;
 export const WORLD_SECTION_NAME = "wechat-worldbook";
 export const WORLD_SECTION_ORDER = 1;

@@ -236,6 +236,37 @@ function apply(ctx: any, _config: unknown) {
   let careLastSentTs = 0;
   let careSentDay = "";
   let careSentToday = 0;
+  const careStateFile = join(dataDir, "care-state.json");
+
+  /** 启动时恢复：否则重启 DSH 会把「今日已发次数」清零，等于绕过每日上限。 */
+  function loadCareState(): void {
+    try {
+      if (!existsSync(careStateFile)) return;
+      const j = JSON.parse(readFileSync(careStateFile, "utf8"));
+      if (Number.isFinite(Number(j?.lastSentTs))) careLastSentTs = Number(j.lastSentTs);
+      if (Number.isFinite(Number(j?.sentToday))) careSentToday = Number(j.sentToday);
+      if (typeof j?.day === "string") careSentDay = j.day;
+      log(
+        "info",
+        `已恢复主动关心状态（${careSentDay || "未知日期"} 已发 ${careSentToday} 次，` +
+          `上次 ${careLastSentTs ? new Date(careLastSentTs).toLocaleString("zh-CN") : "从未"}）`,
+      );
+    } catch (error) {
+      logger.warn(`[${name}] 读取 care-state 失败: ${String(error)}`);
+    }
+  }
+
+  function saveCareState(): void {
+    try {
+      writeFileSync(
+        careStateFile,
+        JSON.stringify({ day: careSentDay, sentToday: careSentToday, lastSentTs: careLastSentTs }),
+        "utf8",
+      );
+    } catch (error) {
+      logger.warn(`[${name}] 写入 care-state 失败: ${String(error)}`);
+    }
+  }
   /** 上一次「未触发」的原因，只在变化时写日志，避免轮询刷屏。 */
   let careLastReason = "";
 
@@ -278,6 +309,67 @@ function apply(ctx: any, _config: unknown) {
     return null;
   }
 
+  /**
+   * 每个 agent 作用域里注册的「我们的人设段」disposer。
+   * 反复调用时先撤掉上一次的再注册，避免一层层堆叠。
+   */
+  const personaSectionDisposers = new WeakMap<object, () => void>();
+  /** 上一次注入的文本，相同就只静默重注册（不重复打日志）。 */
+  const personaTextCache = new WeakMap<object, string>();
+
+  /**
+   * 注册（覆盖）人设段。
+   *
+   * 背景：DSH 0.3 的「聊天模式」Agent 预设挂了一个 complete: true 的
+   * deployment:persona-prefix（文本是「该助手为DeepSeek，由深度求索公司创造。」）。
+   * complete 段会成为系统提示词的唯一段，其余 section 全被丢——所以只注册
+   * 自己的段落没用，必须**占用同一个 name** 且显式 complete: false 把它顶掉，
+   * 这会同时解除 complete 独占，让世界书等其他段恢复可见。
+   *
+   * 调用时机：setup 里注册一次；每次 followup 前再 ensure 一次；
+   * agent/pre-step 钩子里也 ensure 一次——因为聊天模式 presetz 的挂载发生在
+   * 会话首次 running（turn/start 前），必然晚于 setup，只靠 setup 会被覆盖。
+   */
+  function ensurePersonaSection(agentCtx: any): void {
+    if (!agentCtx) return;
+    const found = findSystemPrompt(agentCtx);
+    if (!found) return;
+
+    // 先撤上一轮注册的（如果有），避免名字相同的段多层叠加。
+    const prev = personaSectionDisposers.get(agentCtx);
+    if (prev) {
+      try {
+        prev();
+      } catch {
+        /* ignore */
+      }
+      personaSectionDisposers.delete(agentCtx);
+    }
+
+    const text = activePersonaText(store.config);
+    if (!text) return;
+
+    try {
+      const dispose = found.sp.section({
+        name: PERSONA_SECTION_NAME,
+        order: PERSONA_SECTION_ORDER,
+        text,
+        complete: false,
+        interpolate: false,
+      });
+      if (typeof dispose === "function") personaSectionDisposers.set(agentCtx, dispose);
+      if (personaTextCache.get(agentCtx) !== text) {
+        personaTextCache.set(agentCtx, text);
+        log(
+          "info",
+          `人设已注入（${text.length} 字，段 ${PERSONA_SECTION_NAME}，complete=false，来源 ${found.from}）`,
+        );
+      }
+    } catch (error) {
+      logger.warn(`[${name}] 人设注入异常（已隔离）: ${String(error)}`);
+    }
+  }
+
   const setup = (agentCtx: any) => {
     // 这个回调只在 agent 创建/恢复时跑一次，任何异常都不能影响 agent 本身。
     const found = findSystemPrompt(agentCtx);
@@ -285,26 +377,26 @@ function apply(ctx: any, _config: unknown) {
       logger.warn(`[${name}] systemPrompt 服务不可用，跳过人设/世界书注入`);
       return;
     }
-    const { sp, from } = found;
 
-    // -- 人设：独立段名（wechat-persona，order=0），排在工具/策略段之前 --
+    // 人设：同名槽 + complete:false（详见 ensurePersonaSection 注释）
+    ensurePersonaSection(agentCtx);
+
+    // 每步开始前再 ensure 一次：聊天模式 preset 的挂载晚于 setup，
+    // 只靠 setup 里的注册会立刻被它覆盖掉。
     try {
-      const text = activePersonaText(store.config);
-      if (text) {
-        sp.section({ name: PERSONA_SECTION_NAME, order: PERSONA_SECTION_ORDER, text, interpolate: false });
-        log("info", `人设已注入（${text.length} 字，段 ${PERSONA_SECTION_NAME}，来源 ${from}）`);
-      } else {
-        log("info", "人设未注入：没有激活的人设（persona.active 为空）");
-      }
+      agentCtx.on?.("agent/pre-step", async (_payload: any, next: any) => {
+        ensurePersonaSection(agentCtx);
+        return typeof next === "function" ? await next() : undefined;
+      });
     } catch (error) {
-      logger.warn(`[${name}] 人设注入异常（已隔离）: ${String(error)}`);
+      logger.warn(`[${name}] 注册 agent/pre-step 人设钩子失败: ${String(error)}`);
     }
 
     // -- 世界书：只注入「无关键词」的常驻条目；关键词条目在每轮消息里按需拼接 --
     try {
       const wb = worldbookSection(store.config);
       if (wb) {
-        sp.section(wb);
+        found.sp.section(wb);
         log("info", `世界书常驻条目已注入（段 ${wb.name}）`);
       }
     } catch (error) {
@@ -399,6 +491,7 @@ function apply(ctx: any, _config: unknown) {
       const live = agents.get(existing.sessionId);
       if (live) {
         sessionMap.touch(peer);
+        ensurePersonaSection((live as any)?.ctx ?? live);
         return live;
       }
       // 2. 无 live agent（插件重启后）→ 用持久化会话恢复历史。
@@ -409,6 +502,7 @@ function apply(ctx: any, _config: unknown) {
           setup,
         });
         handles.set(peer, handle);
+        ensurePersonaSection((handle.agent as any)?.ctx ?? handle.agent);
         return handle.agent;
       } catch (error) {
         logger.warn(`[${name}] resume ${peer} 失败，将新建会话: ${String(error)}`);
@@ -427,6 +521,7 @@ function apply(ctx: any, _config: unknown) {
     });
     sessionMap.set(peer, { sessionId, peerType, displayName, lastSeen: Date.now() });
     handles.set(peer, handle);
+    ensurePersonaSection((handle.agent as any)?.ctx ?? handle.agent);
     return handle.agent;
   }
 
@@ -700,6 +795,7 @@ function apply(ctx: any, _config: unknown) {
       if (!force) {
         careLastSentTs = Date.now();
         careSentToday += 1;
+        saveCareState();
       }
       logger.info(`[${name}] 主动搭话${force ? "(测试)" : ""} ${peer}：${truncate(replyText)}`);
     } catch (error) {
@@ -715,6 +811,7 @@ function apply(ctx: any, _config: unknown) {
       if (careSentDay !== day) {
         careSentDay = day;
         careSentToday = 0;
+        saveCareState();
       }
       const decision = careDue(store.config.care, { lastSentTs: careLastSentTs, sentToday: careSentToday, now });
       if (!decision.due) {
@@ -847,6 +944,9 @@ function apply(ctx: any, _config: unknown) {
       logger.warn(`[${name}] 朋友圈自动循环异常: ${String(error)}`);
     }
   }
+
+  // 启动时恢复主动关心计数（每日上限跨重启有效）。
+  loadCareState();
 
   // 初始调度（配置热更新时由 config.set 重新调度，见下方）。
   scheduleMoments();
