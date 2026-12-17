@@ -11,7 +11,7 @@
 import { appendFileSync, mkdirSync, statSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createRequire } from "node:module";
-import { resolveDshHome } from "./dsh-home";
+import { resolveDshHome } from "@deepseek-ai/dsh-home-paths";
 import {
   createMemoryLayout,
   normalizeMemoryTopic,

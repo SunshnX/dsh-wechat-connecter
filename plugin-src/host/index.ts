@@ -16,7 +16,7 @@ import { createRequire } from "node:module";
 import { isAbsolute, join, resolve } from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import z from "@deepseek-ai/schemastery";
-import { resolveDshHome } from "./dsh-home";
+import { resolveDshHome } from "@deepseek-ai/dsh-home-paths";
 
 const require = createRequire(import.meta.url);
 const PLUGIN_VERSION: string = (require("../package.json") as { version?: string }).version ?? "0.0.0";
@@ -35,9 +35,7 @@ import { installMomentsTools } from "./moments-tools";
 import { careDue } from "./care";
 
 const name = "dsh-wechat-connecter";
-const inject = ["connection", "sessionTitle", "tools", "credentials"] as string[];
-// systemPrompt 不放进 inject：DSH 0.3 起这个服务可能不存在（改由工作区 persona 文件注入），
-// 一旦声明为必需依赖，插件会一直等服务而永远不激活，所有功能一起失效。
+const inject = ["connection", "sessionTitle", "systemPrompt", "tools", "credentials"] as string[];
 
 // ---------------------------------------------------------------------------
 // Config schema (for the DSH config editor / form auto-generation reference).
@@ -261,106 +259,25 @@ function apply(ctx: any, _config: unknown) {
   // -- agent creation / resume ---------------------------------------------
   // 人设注入是第一优先级：在任何其他逻辑之前执行，且完全异常隔离——
   // 即便人设解析/注册出错，也只告警，绝不抛错拖垮 agent 的创建/恢复。
-  /**
-   * 找到可用的 systemPrompt 服务。
-   *
-   * DSH 0.3 之前是 agentCtx.get("systemPrompt").section({...})；
-   * 新版把这个服务撤了（人设改从工作区 SOUL.md / IDENTITY.md 收集）。
-   * 这里不写死一个来源，逐个试，全都不行就返回 null 走文件兜底。
-   */
-  function findSystemPrompt(agentCtx?: any): any {
-    const sources: Array<() => any> = [
-      () => agentCtx?.systemPrompt,
-      () => agentCtx?.get?.("systemPrompt"),
-      () => agentCtx?.get?.("prompt"),
-      () => ctx.get?.("systemPrompt"),
-      () => (ctx as any).systemPrompt,
-    ];
-    for (const pick of sources) {
-      try {
-        const sp = pick();
-        if (sp && typeof sp.section === "function") return sp;
-      } catch {
-        /* 换下一个来源 */
-      }
-    }
-    return null;
-  }
-
-  /** 是否退到了「写工作区文件」这条路（新版 DSH 才需要）。 */
-  let personaViaFile = false;
-  const PERSONA_FILE_MARK = "<!-- dsh-wechat-connecter:auto-persona -->";
-
-  /** 人设正文 + 世界书常驻条目，拼成 SOUL.md 的内容。 */
-  function personaFileContent(): string {
-    const parts: string[] = [];
-    const persona = activePersonaText(store.config);
-    if (persona.trim()) parts.push(persona.trim());
-    const wb = worldbookSection(store.config);
-    if (wb?.text) parts.push(String(wb.text));
-    return parts.join("\n\n");
-  }
-
-  /**
-   * 把人设写进会话工作区的 SOUL.md。
-   *
-   * 新版 DSH 从工作区根目录读 SOUL.md / IDENTITY.md 注入提示词，
-   * 所以我们把激活的人设落到那里。为免覆盖用户自己的 SOUL.md：
-   * 只有文件不存在、或者文件是插件自己写的（带标记）才写。
-   */
-  function syncPersonaFile(): void {
-    try {
-      const content = personaFileContent();
-      const dir = resolveWorkspace();
-      const file = join(dir, "SOUL.md");
-      if (!content) {
-        // 人设被停用：删掉插件写的那份，别把空内容或旧人设留在工作区。
-        try {
-          if (existsSync(file) && readFileSync(file, "utf8").includes(PERSONA_FILE_MARK)) rmSync(file, { force: true });
-        } catch {
-          /* ignore */
-        }
-        return;
-      }
-      mkdirSync(dir, { recursive: true });
-      if (existsSync(file)) {
-        const current = readFileSync(file, "utf8");
-        if (!current.includes(PERSONA_FILE_MARK)) {
-          log("warn", `工作区已有自己的 SOUL.md（非插件生成），未覆盖：${file}。人设未注入。`);
-          return;
-        }
-      }
-      writeFileSync(file, `${PERSONA_FILE_MARK}\n${content}\n`, "utf8");
-      log("info", `人设已写入工作区 SOUL.md：${file}`);
-    } catch (error) {
-      log("warn", `写入人设文件失败：${String(error)}`);
-    }
-  }
-
   const setup = (agentCtx: any) => {
     // 这个回调只在 agent 创建/恢复时跑一次，任何异常都不能影响 agent 本身。
-    const sp = findSystemPrompt(agentCtx);
-    const personaText = activePersonaText(store.config);
-
-    if (!sp) {
-      // 新版 DSH：没有 systemPrompt.section 了，改走工作区文件。
-      personaViaFile = true;
-      log("warn", `没有可用的 systemPrompt.section，改用人设文件注入（工作区 SOUL.md）`);
-      if (personaText) syncPersonaFile();
+    const sp = agentCtx?.systemPrompt ?? agentCtx?.get?.("systemPrompt");
+    if (!sp || typeof sp.section !== "function") {
+      logger.warn(`[${name}] systemPrompt 服务不可用，跳过人设/世界书注入`);
       return;
     }
-    personaViaFile = false;
 
     // -- 人设：占用 DSH 的人设专用槽位（deployment:persona-prefix, order=0）--
     try {
-      if (personaText) {
+      const text = activePersonaText(store.config);
+      if (text) {
         try {
-          sp.section({ name: PERSONA_SECTION_NAME, order: PERSONA_SECTION_ORDER, text: personaText, interpolate: false });
+          sp.section({ name: PERSONA_SECTION_NAME, order: PERSONA_SECTION_ORDER, text, interpolate: false });
         } catch (prefixError) {
           // 槽位可能已被部署人设占用，回退到独立名字，仍尽量靠前。
           logger.warn(`[${name}] 人设专用槽位注册失败，回退独立槽位: ${String(prefixError)}`);
           try {
-            sp.section({ name: "wechat-persona", order: 1, text: personaText, interpolate: false });
+            sp.section({ name: "wechat-persona", order: 1, text, interpolate: false });
           } catch (fallbackError) {
             logger.warn(`[${name}] 人设回退槽位也失败: ${String(fallbackError)}`);
           }
@@ -378,17 +295,6 @@ function apply(ctx: any, _config: unknown) {
       logger.warn(`[${name}] 世界书注入异常（已隔离）: ${String(error)}`);
     }
   };
-
-  // 启动时先探一次：新版 DSH 没有 systemPrompt.section，直接把激活的人设落到工作区，
-  // 不必等到第一个 agent 创建（也就不会出现「先收到消息才生效」的空窗）。
-  try {
-    if (!findSystemPrompt()) {
-      personaViaFile = true;
-      syncPersonaFile();
-    }
-  } catch {
-    /* 探测失败不阻塞插件启动 */
-  }
 
   // 默认模型路由：未显式选模型的 Session 跟随 DSH 默认模型（参考官方 ApiSessionAgentController）。
   function agentOptions(): { provider: string; model: string; reasoningEffort?: string } | undefined {
@@ -1965,7 +1871,6 @@ function apply(ctx: any, _config: unknown) {
             return fail("lore-write-failed", `写入失败：${String(error)}`);
           }
           log("info", `已保存${kind === "worldbook" ? "世界书" : "人设"}「${name}」（${content.length} 字符）`);
-          if (personaViaFile) syncPersonaFile();
           return { ok: true, value: { name, content } };
         }
         case "lore.delete": {
@@ -1988,7 +1893,6 @@ function apply(ctx: any, _config: unknown) {
             store.patch({ persona: { ...store.config.persona, active: "" } } as any);
           }
           log("info", `已删除${kind === "worldbook" ? "世界书" : "人设"}「${name}」`);
-          if (personaViaFile) syncPersonaFile();
           return { ok: true, value: { name } };
         }
         case "lore.setActive": {
@@ -1996,11 +1900,9 @@ function apply(ctx: any, _config: unknown) {
           const name = safeName(String(payload?.name ?? ""));
           if (kind === "worldbook") {
             const next = store.patch({ worldbook: { ...store.config.worldbook, active: name } } as any);
-            if (personaViaFile) syncPersonaFile();
             return { ok: true, value: { active: (next as any).worldbook?.active ?? "" } };
           }
           const next = store.patch({ persona: { ...store.config.persona, active: name } } as any);
-          if (personaViaFile) syncPersonaFile();
           return { ok: true, value: { active: next.persona?.active ?? "" } };
         }
         // 兼容旧前端：persona.save / delete / setActive 转成 lore.*
