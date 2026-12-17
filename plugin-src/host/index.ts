@@ -350,14 +350,38 @@ function apply(ctx: any, _config: unknown) {
     if (!text) return;
 
     try {
-      const dispose = found.sp.section({
-        name: PERSONA_SECTION_NAME,
-        order: PERSONA_SECTION_ORDER,
-        text,
-        complete: false,
-        interpolate: false,
+      const disposers: Array<() => void> = [];
+      // 人设：占同名槽 + complete:false，解除聊天模式 preset 的 complete 独占
+      disposers.push(
+        found.sp.section({
+          name: PERSONA_SECTION_NAME,
+          order: PERSONA_SECTION_ORDER,
+          text,
+          complete: false,
+          interpolate: false,
+        }) as () => void,
+      );
+      // 内置身份句「You are an AI agent powered by DeepSeek Harness.」（harness:identity, -1000）：
+      // 聊天模式 complete 时它本来也不显示；我们解除 complete 后它冒出来会跟人设抢身份，
+      // 于是同时在同 scope 里注册同名空段把它盖掉。
+      disposers.push(
+        found.sp.section({
+          name: "harness:identity",
+          order: -1000,
+          text: "",
+          complete: false,
+          interpolate: false,
+        }) as () => void,
+      );
+      personaSectionDisposers.set(agentCtx, () => {
+        for (const d of disposers) {
+          try {
+            if (typeof d === "function") d();
+          } catch {
+            /* ignore */
+          }
+        }
       });
-      if (typeof dispose === "function") personaSectionDisposers.set(agentCtx, dispose);
       if (personaTextCache.get(agentCtx) !== text) {
         personaTextCache.set(agentCtx, text);
         log(
@@ -2255,6 +2279,28 @@ function apply(ctx: any, _config: unknown) {
       }
       logger.info(`[${name}] 定时任务投递已启用（监听 session/event）`);
       log("info", "定时任务投递已启用（监听 session/event）");
+
+      // 预设（重新）挂载后立刻重新占位。
+      // registry 的顺序是「先 mount preset，再 append agent-preset/selected → 全局 emit」，
+      // 我们在事件回调里覆盖：首次系统提示词组装时 complete 已经变成 false，
+      // 不会先以 complete 组装一次再替换（那样会留下
+      // 「From this point onward, the following system-prompt sections replace all earlier...」）。
+      try {
+        ctx.on(
+          "agent-preset/selected",
+          (sessionId: any) => {
+            try {
+              const ag = (ctx as any).get?.("agents")?.get?.(String(sessionId));
+              if (ag) ensurePersonaSection((ag as any).ctx ?? ag);
+            } catch {
+              /* ignore */
+            }
+          },
+          { global: true },
+        );
+      } catch (error) {
+        logger.warn(`[${name}] 监听 agent-preset/selected 失败: ${String(error)}`);
+      }
     } else {
       logger.warn(`[${name}] ctx.on 不可用，定时任务投递无法启用。`);
       log("warn", "ctx.on 不可用，定时任务投递无法启用。");
