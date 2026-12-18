@@ -146,6 +146,27 @@ def main() -> int:
     # 注入 Node 宿主半解析好的 ASR 配置（apiKey 不落盘，仅存在于进程内存）。
     voice_configure(config.get("asr"))
 
+    # 后台预热图片解密密钥：首次收图前就尝试把 AES 密钥扫出来并持久化，
+    # 让「第一条图片」也能直接解密，而不是退回「[图片]」。放在独立线程里，
+    # 绝不影响监听线程 —— 收不到图、后续消息也收不到的卡死问题多半就是
+    # 这条「等最多 53 秒扫微信内存」在监听线程里被同步执行造成的。
+    if send_images:
+        try:
+            import threading as _th
+
+            def _warm_image_key() -> None:
+                try:
+                    from wechatauto.media import MediaDownloader
+                    key = MediaDownloader(db).detect_image_key()
+                    log("info", "图片解密密钥已就绪" if key else
+                        "图片解密密钥暂未就绪：请在微信里点开任意一张图片查看大图后即可自动解密")
+                except Exception as exc:  # noqa: BLE001
+                    log("warn", f"图片密钥预热失败：{exc}")
+
+            _th.Thread(target=_warm_image_key, name="warm-image-key", daemon=True).start()
+        except Exception:  # noqa: BLE001
+            pass
+
     runtime = WeChatRuntime(db, send_mode=send_mode, bot_name=bot_name,
                             voice_recognition=voice_recognition,
                             send_images=send_images, media_dir=media_dir)
@@ -296,6 +317,8 @@ class WeChatRuntime:
         self.voice_recognition = voice_recognition
         self.send_images = send_images
         self.media_dir = media_dir
+        self._image_key_hint_once = False
+        self._image_key_warming = False
         self._listener = None
         self._send_lock = threading.Lock()
         self._gui = None
@@ -355,16 +378,29 @@ class WeChatRuntime:
     def _download_image(self, username: str, local_id, shard) -> str | None:
         """下载并解密一条图片消息，返回落盘绝对路径；失败/无本地副本返回 None。
 
-        图片在本地最多三档：原图（_h.dat，点过「查看原图」才有）、微信默认下发的
-        压缩版（.dat）、缩略图（_t.dat）。用 tier="best" 按原图 > 压缩版 > 缩略图取，
-        并把档位标在文件名上；解密依赖 wechatauto 自动派生 aes/xor 密钥。
+        **绝不阻塞监听线程**。AES 密钥只有在用户于微信里点开过任意一张大图、
+        程序扫到内存后才会持久化。若密钥尚未就绪，这里**只读本地缓存，拿不到就
+        立刻放弃**（退回「[图片]」文字），绝不调用 detect_image_key()——那会在
+        监听线程上「等最多 53 秒」扫描微信内存，把整条收消息流水线卡死：
+        图片发不出去、后续消息也收不到（正是本次线上异常）。
         """
         try:
-            os.makedirs(self.media_dir, exist_ok=True)
             from wechatauto.media import MediaDownloader
+            os.makedirs(self.media_dir, exist_ok=True)
             dl = MediaDownloader(self.db, save_dir=self.media_dir)
+            # 只读本地缓存（JSON 文件 + AES 验一块），不做内存扫描。
+            key = dl._load_persisted_key()  # noqa: SLF001
+            if not key:
+                if not self._image_key_hint_once:
+                    self._image_key_hint_once = True
+                    log("warn", "图片解密密钥尚未就绪：请在微信里点开任意一张图片查看大图，"
+                                "程序后台抓到密钥后，之后的图片即可自动解密转发。本次先按「[图片]」处理。")
+                # 后台派生一次密钥（可能扫微信内存，最多等几十秒），成功后下次图片即可解密。
+                self._warm_image_key_async()
+                return None
+            # 显式传入已持久化的密钥，download_image 便不会再触发内存扫描。
             path = dl.download_image(
-                username, int(local_id), tier="best", shard=(shard or None))
+                username, int(local_id), tier="best", shard=(shard or None), aes_key=key)
             if path:
                 log("info", f"图片已下载（{username}/{local_id}）：{path}")
             else:
@@ -373,6 +409,25 @@ class WeChatRuntime:
         except Exception as exc:  # noqa: BLE001
             log("warn", f"下载图片失败（{username}/{local_id}）：{exc}")
             return None
+
+    def _warm_image_key_async(self) -> None:
+        """后台派生并持久化图片解密密钥（不阻塞监听线程，最多跑一次）。"""
+        if self._image_key_warming:
+            return
+        self._image_key_warming = True
+
+        def _run() -> None:
+            try:
+                from wechatauto.media import MediaDownloader
+                key = MediaDownloader(self.db).detect_image_key()
+                log("info", "图片解密密钥已就绪" if key else
+                    "图片解密密钥仍未就绪：请先在微信里点开任意一张图片查看大图")
+            except Exception as exc:  # noqa: BLE001
+                log("warn", f"图片密钥派生失败：{exc}")
+            finally:
+                self._image_key_warming = False
+
+        threading.Thread(target=_run, name="derive-image-key", daemon=True).start()
 
     def _on_message(self, msg: dict, _listener) -> None:
         """Listener callback: `msg` dict 字段（wechatauto 1.3.0.2）：
