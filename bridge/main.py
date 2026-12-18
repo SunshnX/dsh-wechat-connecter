@@ -107,6 +107,10 @@ def main() -> int:
     poll_interval = float(config.get("pollInterval", 0.5))
     bot_name = str(config.get("botName", ""))
     voice_recognition = bool(config.get("voiceRecognition", True))
+    send_images = bool(config.get("sendImages", True))
+    media_dir = str(config.get("mediaDir", "") or "").strip()
+    if not media_dir:
+        media_dir = os.path.join(os.path.expanduser("~"), ".dsh", "dsh-wechat-connecter", "media")
 
     log("info", "桥接启动，正在导入 wechatauto…")
     try:
@@ -142,8 +146,12 @@ def main() -> int:
     # 注入 Node 宿主半解析好的 ASR 配置（apiKey 不落盘，仅存在于进程内存）。
     voice_configure(config.get("asr"))
 
+    # 图片不再靠扫微信内存抠 AES 密钥（个人微信本地库多台机器派生不出来）。
+    # 改为：本地有解密副本就直接读，否则后台驱动微信客户端导出明文，见 _download_image。
+
     runtime = WeChatRuntime(db, send_mode=send_mode, bot_name=bot_name,
-                            voice_recognition=voice_recognition)
+                            voice_recognition=voice_recognition,
+                            send_images=send_images, media_dir=media_dir)
     runtime.start_listener(interval=poll_interval)
     log("info", f"监听器已启动（间隔 {poll_interval}s，发送模式 {send_mode}）")
     if voice_recognition and (config.get("asr") or {}).get("enabled"):
@@ -283,11 +291,16 @@ class WeChatRuntime:
     """Owns the DB Listener and the send path."""
 
     def __init__(self, db, send_mode: str = "auto", bot_name: str = "",
-                 voice_recognition: bool = True):
+                 voice_recognition: bool = True, send_images: bool = True,
+                 media_dir: str = ""):
         self.db = db
         self.send_mode = send_mode
         self.bot_name = bot_name
         self.voice_recognition = voice_recognition
+        self.send_images = send_images
+        self.media_dir = media_dir
+        self._image_key_hint_once = False
+        self._image_key_warming = False
         self._listener = None
         self._send_lock = threading.Lock()
         self._gui = None
@@ -344,6 +357,75 @@ class WeChatRuntime:
         except Exception as exc:  # noqa: BLE001
             log("warn", f"检查消息水位异常：{exc}")
 
+    def _download_image(self, username: str, local_id, shard) -> str | None:
+        """获取一条图片消息的明文文件，返回落盘绝对路径；失败返回 None。
+
+        对齐 dsh-im 的思路：**由持有凭证的一侧去取图，不自己抠解密密钥**。
+        dsh-im 用 iLink Bot 消息里的 CDN URL + aeskey 下载解密；本项目走的是个人
+        微信本地库，wechatauto 实测（源码 2026-11-21 注释）CDN blob 在 4.x 是
+        filekey、无 URL、直下不可行，本地 .dat 的 AES 密钥又依赖扫微信内存、
+        多台机器上派生不出来（cfg_dword/image_digest 均缺失）。所以这里改走
+        wechatauto 官方在「密钥拿不到时」的唯一出路：让微信客户端自己把图另存
+        成明文（download_image_original 的「保存」兜底 / save_visible_image），
+        我们再读这份明文。
+
+        **绝不阻塞监听线程**：整段放进后台线程，监听器立刻继续收消息；图片拿到
+        后由 on_image_ready 回调补投给对应会话。拿不到就退回「[图片]」文字。
+        """
+        try:
+            os.makedirs(self.media_dir, exist_ok=True)
+            from wechatauto.media import MediaDownloader
+            # 关键：限制内存扫描超时，避免旧版本（1.3.0.2）在监听线程里
+            # 扫微信内存等密钥长达 53 秒，把收消息流水线卡死（回归防护）。
+            # 1.3.0.10 走 kvcomm 离线派生，毫秒级命中，这个上限不会触发。
+            dl = MediaDownloader(self.db, save_dir=self.media_dir, image_key_scan_timeout=2.0)
+            # 免界面快路：本机若已有解密好的原图/压缩图，直接拿，最快且不碰 UI。
+            try:
+                quick = dl.download_image(
+                    username, int(local_id), tier="best", shard=(shard or None))
+            except Exception:  # noqa: BLE001 —— 密钥派生失败属预期，往下走客户端导出
+                quick = None
+            if quick:
+                log("info", f"图片已就绪（本地副本，{username}/{local_id}）：{quick}")
+                return quick
+            log("debug", f"本地图片需客户端导出（{username}/{local_id}）：无可用解密密钥")
+            return None
+        except Exception as exc:  # noqa: BLE001
+            log("warn", f"获取图片失败（{username}/{local_id}）：{exc}")
+            return None
+
+    def _image_key_hint(self) -> None:
+        if not self._image_key_hint_once:
+            self._image_key_hint_once = True
+            log("warn", "图片暂以「[图片]」转发：个人微信本地库图片需微信客户端解密，"
+                        "当前无法自动导出明文。可在微信里点开该图确认可读。")
+
+    def _export_image_from_wechat_async(self, username: str, local_id, shard, display: str) -> None:
+        """后台驱动微信把图另存为明文（唯一不依赖 AES 密钥的路径）。
+
+        走 wechatauto 的 download_image_original：它内部先查盘、命中离线快路就
+        直接给明文；否则驱动界面点开原图，并从「保存」对话框兜底拿到明文文件。
+        整段在后台线程，UI 操作最多 60 秒也不会卡住消息接收。
+        """
+        def _run() -> None:
+            try:
+                from wechatauto.media import MediaDownloader
+                dl = MediaDownloader(self.db, save_dir=self.media_dir, image_key_scan_timeout=5.0)
+                path = dl.download_image_original(
+                    username, int(local_id), save_dir=self.media_dir,
+                    chat_name=display or username, timeout=60.0,
+                    shard=(shard or None), scroll=True)
+                if path:
+                    log("info", f"图片已由微信客户端导出（{username}/{local_id}）：{path}")
+                    emit("image_ready", username=username, localId=local_id,
+                         images=[path], displayName=display)
+                else:
+                    log("debug", f"微信客户端导出图片未果（{username}/{local_id}）")
+            except Exception as exc:  # noqa: BLE001
+                log("warn", f"微信客户端导出图片异常（{username}/{local_id}）：{exc}")
+
+        threading.Thread(target=_run, name="export-image", daemon=True).start()
+
     def _on_message(self, msg: dict, _listener) -> None:
         """Listener callback: `msg` dict 字段（wechatauto 1.3.0.2）：
         local_id / type(中文名，如"文本") / sender_id(数字 rowid，非 wxid) /
@@ -387,6 +469,7 @@ class WeChatRuntime:
                     log("warn", f"语音识别异常：{exc}")
 
             # 图片/视频/表情：原始 XML 换成可读占位符，别把 CDN XML 当正文发给模型。
+            images: list[str] = []
             if content:
                 try:
                     from link import detect_media_placeholder
@@ -394,6 +477,18 @@ class WeChatRuntime:
                     if placeholder is not None:
                         content = placeholder
                         log("info", f"媒体消息（{username}）→ {placeholder}")
+                        # 图片直传：本地快路命中就随消息带明文路径；
+                        # 未命中则后台驱动微信客户端导出，稍后 image_ready 补投。
+                        if placeholder == "[图片]" and self.send_images:
+                            p = self._download_image(
+                                username, msg.get("local_id"), msg.get("shard"))
+                            if p:
+                                images.append(p)
+                            else:
+                                self._image_key_hint()
+                                self._export_image_from_wechat_async(
+                                    username, msg.get("local_id"),
+                                    msg.get("shard"), self._display_name(username))
                 except Exception as exc:  # noqa: BLE001
                     log("warn", f"媒体占位符处理异常：{exc}")
 
@@ -429,6 +524,7 @@ class WeChatRuntime:
                 messageType=str(msg_type or ""),
                 localId=msg.get("local_id"),
                 createTime=msg.get("create_time"),
+                images=images,
             )
         except Exception as exc:  # noqa: BLE001
             log("error", f"处理消息回调异常：{exc}")

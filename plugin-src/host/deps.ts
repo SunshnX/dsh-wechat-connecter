@@ -1,12 +1,21 @@
 // Python interpreter detection and bridge dependency management.
 
 import { spawn } from "node:child_process";
-import { existsSync, readdirSync, statSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { existsSync, readdirSync, statSync, mkdirSync, readFileSync, writeFileSync, rmSync, cpSync } from "node:fs";
+import { join, dirname, basename } from "node:path";
 import { homedir } from "node:os";
 import type { WechatConnecterConfig } from "./config";
 
-export const WECHATAUTO_VERSION = "1.3.0.2";
+/** 升级目标版本：1.3.0.10 起支持 kvcomm 离线派生图片密钥（无需扫微信内存）。 */
+export const WECHATAUTO_VERSION = "1.3.0.10";
+
+/** 升级前的稳定基线：回退时若拿不到备份，至少能回到这个已知可用版本。 */
+export const WECHATAUTO_BASELINE_VERSION = "1.3.0.2";
+
+/** 升级/回退状态文件名（放插件数据目录）。 */
+const UPGRADE_STATE_FILE = "wechatauto-upgrade.json";
+/** 升级前包目录的物理备份根目录（放插件数据目录）。 */
+const UPGRADE_BACKUP_DIR = "wechatauto-backup";
 
 export interface DepCheckResult {
   ok: boolean;
@@ -249,6 +258,279 @@ export interface DepsProgress {
   /** 最新一行 pip 输出。 */
   line: string;
   done: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// wechatauto 升级 / 回退
+//
+// 设计目标：**升级前先把已安装的包物理备份**，升级后校验版本与可导入性；
+// 任何一步失败都自动还原备份，保证「升级后一定能回到升级前可用状态」。
+// 这样即便新版本在用户机器上不兼容，也能一键回退，而不是把环境搞坏。
+// ---------------------------------------------------------------------------
+
+export type UpgradeStatus =
+  | "never"        // 从未升级过（当前就是基线/任意版本，无备份）
+  | "upgraded"     // 已升级到目标版本，且有备份
+  | "rolled_back"  // 已回退，备份仍在（可再次升级）
+  | "in_progress"
+  | "failed";
+
+export interface WechatautoUpgradeState {
+  status: UpgradeStatus;
+  /** 升级前版本（备份来源）。 */
+  fromVersion: string;
+  /** 升级目标版本。 */
+  toVersion: string;
+  /** 当前实际安装版本（校验后写入）。 */
+  installedVersion: string;
+  /** 备份目录绝对路径（含 wechatauto 包与 dist-info）。 */
+  backupPath: string | null;
+  message: string;
+  updatedAt: number;
+}
+
+function upgradeStatePath(dataDir: string): string {
+  return join(dataDir, UPGRADE_STATE_FILE);
+}
+
+export function readUpgradeState(dataDir: string): WechatautoUpgradeState {
+  const empty: WechatautoUpgradeState = {
+    status: "never", fromVersion: "", toVersion: WECHATAUTO_VERSION,
+    installedVersion: "", backupPath: null, message: "", updatedAt: 0,
+  };
+  try {
+    const p = upgradeStatePath(dataDir);
+    if (!existsSync(p)) return empty;
+    const raw = JSON.parse(readFileSync(p, "utf8")) as Partial<WechatautoUpgradeState>;
+    return { ...empty, ...raw };
+  } catch {
+    return empty;
+  }
+}
+
+function writeUpgradeState(dataDir: string, state: WechatautoUpgradeState): void {
+  mkdirSync(dataDir, { recursive: true });
+  writeFileSync(upgradeStatePath(dataDir), JSON.stringify(state, null, 2), "utf8");
+}
+
+/** 定位已安装的 wechatauto 包目录与 dist-info 目录（用于物理备份/还原）。 */
+async function probePackagePaths(python: string): Promise<{ packageDir: string; distInfoDir: string } | null> {
+  const code = [
+    "import importlib.metadata as md, os, site, sys",
+    "d=md.distribution('wechatauto-replica')",
+    "root=d.locate_file('')",
+    "pkg=os.path.join(root,'wechatauto')",
+    "infos=[p for p in site.getsitepackages()+[site.getusersitepackages()] if os.path.isdir(p)]",
+    "di=''",
+    "for sp in infos:",
+    "    for n in os.listdir(sp):",
+    "        if n.lower().startswith('wechatauto_replica-') and n.lower().endswith('.dist-info'):",
+    "            di=os.path.join(sp,n); break",
+    "    if di: break",
+    "print('PKG='+pkg)",
+    "print('DI='+di)",
+  ].join("\n");
+  const r = await runProcess(python, ["-c", code], { timeoutMs: 30_000 });
+  if (r.code !== 0) return null;
+  const get = (k: string) => (r.stdout.split(/[\r\n]+/).find((l) => l.startsWith(k + "=")) ?? "").slice(k.length + 1).trim();
+  const packageDir = get("PKG");
+  const distInfoDir = get("DI");
+  if (!packageDir || !existsSync(packageDir)) return null;
+  return { packageDir, distInfoDir: distInfoDir && existsSync(distInfoDir) ? distInfoDir : "" };
+}
+
+/** 物理备份当前 wechatauto 包：返回备份目录；失败返回 null。 */
+async function backupPackage(python: string, dataDir: string, version: string): Promise<string | null> {
+  const paths = await probePackagePaths(python);
+  if (!paths) return null;
+  const backup = join(dataDir, UPGRADE_BACKUP_DIR, version);
+  try {
+    if (existsSync(backup)) rmSync(backup, { recursive: true, force: true });
+    mkdirSync(backup, { recursive: true });
+    cpSync(paths.packageDir, join(backup, "wechatauto"), { recursive: true });
+    if (paths.distInfoDir) cpSync(paths.distInfoDir, join(backup, basename(paths.distInfoDir)), { recursive: true });
+    // 记录原始绝对路径，回退时精确还原到同一位置。
+    writeFileSync(join(backup, "paths.json"), JSON.stringify(paths, null, 2), "utf8");
+    return backup;
+  } catch {
+    return null;
+  }
+}
+
+/** 从物理备份还原 wechatauto 包；成功 true。 */
+function restorePackage(backupPath: string): boolean {
+  try {
+    const meta = JSON.parse(readFileSync(join(backupPath, "paths.json"), "utf8")) as { packageDir: string; distInfoDir: string };
+    if (!meta.packageDir || !existsSync(join(backupPath, "wechatauto"))) return false;
+    rmSync(meta.packageDir, { recursive: true, force: true });
+    mkdirSync(dirname(meta.packageDir), { recursive: true });
+    cpSync(join(backupPath, "wechatauto"), meta.packageDir, { recursive: true });
+    if (meta.distInfoDir && existsSync(join(backupPath, basename(meta.distInfoDir)))) {
+      rmSync(meta.distInfoDir, { recursive: true, force: true });
+      cpSync(join(backupPath, basename(meta.distInfoDir)), meta.distInfoDir, { recursive: true });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface UpgradeResult {
+  ok: boolean;
+  message: string;
+  fromVersion: string;
+  toVersion: string;
+  /** 是否触发了自动回退。 */
+  autoRolledBack: boolean;
+}
+
+/**
+ * 升级 wechatauto 到目标版本。
+ * 流程：校验当前状态 → 物理备份 → pip 升级 → 校验版本+可导入 → 落状态。
+ * 任一步失败自动从备份还原，保证回到升级前可用状态。
+ */
+export async function upgradeWechatauto(
+  config: WechatConnecterConfig,
+  dataDir: string,
+  onLog: (line: string) => void,
+  onProgress?: (p: DepsProgress) => void,
+): Promise<UpgradeResult> {
+  const resolved = await resolvePython(config);
+  if (!resolved) return { ok: false, message: "未找到可用的 Python 解释器。", fromVersion: "", toVersion: WECHATAUTO_VERSION, autoRolledBack: false };
+  const { python } = resolved;
+
+  const before = await checkDeps(config);
+  if (!before.wechatautoInstalled) {
+    return { ok: false, message: "wechatauto 未安装，请先在桥接页点「安装依赖」。", fromVersion: "", toVersion: WECHATAUTO_VERSION, autoRolledBack: false };
+  }
+  const fromVersion = before.wechatautoVersion;
+  if (fromVersion === WECHATAUTO_VERSION && before.ok) {
+    writeUpgradeState(dataDir, {
+      status: "upgraded", fromVersion, toVersion: WECHATAUTO_VERSION,
+      installedVersion: fromVersion, backupPath: readUpgradeState(dataDir).backupPath,
+      message: "已是目标版本。", updatedAt: Date.now(),
+    });
+    return { ok: true, message: `已是 ${WECHATAUTO_VERSION}，无需升级。`, fromVersion, toVersion: WECHATAUTO_VERSION, autoRolledBack: false };
+  }
+
+  onLog(`[deps] 备份 wechatauto ${fromVersion} …`);
+  const backupPath = await backupPackage(python, dataDir, fromVersion);
+  if (!backupPath) {
+    return { ok: false, message: "升级前备份失败，已中止升级（环境未改动）。", fromVersion, toVersion: WECHATAUTO_VERSION, autoRolledBack: false };
+  }
+
+  writeUpgradeState(dataDir, {
+    status: "in_progress", fromVersion, toVersion: WECHATAUTO_VERSION,
+    installedVersion: fromVersion, backupPath, message: "正在升级…", updatedAt: Date.now(),
+  });
+
+  const result = await pipInstallVersion(python, WECHATAUTO_VERSION, onLog, onProgress);
+  const after = await checkDeps(config);
+  const upgraded = result.ok && after.ok && after.wechatautoVersion === WECHATAUTO_VERSION;
+
+  if (upgraded) {
+    const state: WechatautoUpgradeState = {
+      status: "upgraded", fromVersion, toVersion: WECHATAUTO_VERSION,
+      installedVersion: after.wechatautoVersion, backupPath,
+      message: `已升级到 ${WECHATAUTO_VERSION}，可随时回退到 ${fromVersion}。`, updatedAt: Date.now(),
+    };
+    writeUpgradeState(dataDir, state);
+    return { ok: true, message: state.message, fromVersion, toVersion: WECHATAUTO_VERSION, autoRolledBack: false };
+  }
+
+  // 升级失败或校验不通过 → 自动回退到物理备份。
+  onLog("[deps] 升级未通过校验，自动回退…");
+  const restored = restorePackage(backupPath);
+  const verify = await checkDeps(config);
+  const rolledBack = restored && verify.ok && verify.wechatautoVersion === fromVersion;
+  writeUpgradeState(dataDir, {
+    status: rolledBack ? "rolled_back" : "failed", fromVersion, toVersion: WECHATAUTO_VERSION,
+    installedVersion: verify.wechatautoVersion || "未知", backupPath,
+    message: rolledBack
+      ? `升级失败，已自动回退到 ${fromVersion}。原因：${result.message}`
+      : `升级失败且自动回退未成功，请手动回退或安装依赖。原因：${result.message}`,
+    updatedAt: Date.now(),
+  });
+  return {
+    ok: false,
+    message: rolledBack ? `升级失败，已自动回退到 ${fromVersion}。${result.message}` : `升级失败且回退未完成：${result.message}`,
+    fromVersion, toVersion: WECHATAUTO_VERSION, autoRolledBack: rolledBack,
+  };
+}
+
+/** 回退到升级前版本：优先物理还原备份，失败则用 pip 装回基线版本。 */
+export async function rollbackWechatauto(
+  config: WechatConnecterConfig,
+  dataDir: string,
+  onLog: (line: string) => void,
+  onProgress?: (p: DepsProgress) => void,
+): Promise<UpgradeResult> {
+  const resolved = await resolvePython(config);
+  if (!resolved) return { ok: false, message: "未找到可用的 Python 解释器。", fromVersion: "", toVersion: WECHATAUTO_VERSION, autoRolledBack: false };
+  const { python } = resolved;
+
+  const state = readUpgradeState(dataDir);
+  const target = state.fromVersion || WECHATAUTO_BASELINE_VERSION;
+  const before = await checkDeps(config);
+
+  let restored = false;
+  if (state.backupPath && existsSync(state.backupPath)) {
+    onLog(`[deps] 从物理备份回退到 ${target} …`);
+    restored = restorePackage(state.backupPath);
+  }
+  if (!restored) {
+    onLog(`[deps] 物理备份不可用，改用 pip 安装基线版本 ${target} …`);
+    const r = await pipInstallVersion(python, target, onLog, onProgress);
+    restored = r.ok;
+  }
+
+  const after = await checkDeps(config);
+  const ok = restored && after.ok && after.wechatautoVersion === target;
+  // 保留 fromVersion 为「升级前版本」——回退后仍可再次升级再回退，备份来源不丢。
+  writeUpgradeState(dataDir, {
+    status: ok ? "rolled_back" : "failed", fromVersion: target, toVersion: WECHATAUTO_VERSION,
+    installedVersion: after.wechatautoVersion || "未知", backupPath: state.backupPath,
+    message: ok ? `已回退到 ${target}。` : `回退失败：当前版本 ${after.wechatautoVersion || "未知"}，目标 ${target}。`,
+    updatedAt: Date.now(),
+  });
+  return {
+    ok, message: ok ? `已回退到 ${target}。` : `回退失败，请点「安装依赖」重装 ${WECHATAUTO_BASELINE_VERSION}。`,
+    fromVersion: before.wechatautoVersion, toVersion: target, autoRolledBack: false,
+  };
+}
+
+/** 安装指定版本的 wechatauto-replica（升级/回退共用的 pip 调用）。 */
+function pipInstallVersion(
+  python: string,
+  version: string,
+  onLog: (line: string) => void,
+  onProgress?: (p: DepsProgress) => void,
+): Promise<{ ok: boolean; message: string }> {
+  const packages = [`wechatauto-replica==${version}`];
+  let progress: DepsProgress = { percent: -1, phase: "准备中", line: "", done: false };
+  onProgress?.({ ...progress });
+  return new Promise((resolve) => {
+    const child = spawn(python, ["-m", "pip", "install", "--upgrade", "--progress-bar=on", ...packages], {
+      windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+    });
+    const handle = (d: Buffer) => {
+      const text = d.toString();
+      onLog(text.trimEnd());
+      progress = parsePipProgress(text, progress);
+      onProgress?.({ ...progress });
+    };
+    child.stdout.on("data", handle);
+    child.stderr.on("data", handle);
+    child.on("error", (error) => {
+      onProgress?.({ ...progress, phase: "失败", line: String(error), done: true });
+      resolve({ ok: false, message: String(error) });
+    });
+    child.on("close", (code) => {
+      const ok = code === 0;
+      onProgress?.({ ...progress, percent: ok ? 100 : progress.percent, phase: ok ? "完成" : "失败", done: true });
+      resolve({ ok, message: ok ? "" : `pip 退出码 ${code}` });
+    });
+  });
 }
 
 /** Parse one pip output chunk into a progress snapshot. */

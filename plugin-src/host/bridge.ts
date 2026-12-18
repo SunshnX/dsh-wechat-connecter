@@ -35,6 +35,8 @@ export interface InboundMessage {
   createTime?: number;
   /** 合并多条消息时预拼好的入站文本（processMessage 直接用，不再二次拼装）。 */
   prebuilt?: string;
+  /** 图片源文件本地路径（桥接已解密落盘）；宿主侧读成 base64 再投给模型。 */
+  images?: string[];
 }
 
 export interface BridgeEvent {
@@ -61,6 +63,8 @@ export class BridgeProcess {
   private config: WechatConnecterConfig;
 
   onMessage: ((msg: InboundMessage) => void) | null = null;
+  /** 图片由微信客户端异步导出成功后补投（晚到的图片，单独成一条 user 消息）。 */
+  onImageReady: ((msg: InboundMessage) => void) | null = null;
   onStatusChange: ((status: BridgeStatus) => void) | null = null;
   onLog: ((line: LogLine) => void) | null = null;
   /** 待响应的 stdin 请求（requestId -> resolve），用于朋友圈读取/互动等有返回值的命令。 */
@@ -101,7 +105,7 @@ export class BridgeProcess {
     this.pushLog(level, text);
   }
 
-  start(pythonPath: string, asr?: AsrRuntimeConfig): void {
+  start(pythonPath: string, asr?: AsrRuntimeConfig, mediaDir?: string): void {
     if (this.child) return;
     this.setStatus("starting");
     const configJson = JSON.stringify({
@@ -110,8 +114,10 @@ export class BridgeProcess {
       botName: this.config.botName,
       account: (this.config as any).account ?? "",
       voiceRecognition: this.config.voiceRecognition,
+      sendImages: (this.config as any).media?.sendImages ?? true,
       asr: asr ?? null,
       bridgeDir: this.bridgeDir,
+      mediaDir: mediaDir ?? "",
     });
 
     let child: ChildProcess;
@@ -182,6 +188,21 @@ export class BridgeProcess {
         case "message":
           this.onMessage?.(event as unknown as InboundMessage);
           break;
+        case "image_ready": {
+          // 图片晚到：作为一条纯图片的用户消息补投到对应会话，让模型看到图。
+          const images = Array.isArray(event.images) ? (event.images as string[]).filter((x) => typeof x === "string") : [];
+          this.onImageReady?.({
+            type: "message",
+            peerType: "contact",
+            username: String(event.username ?? ""),
+            displayName: String(event.displayName ?? ""),
+            content: "[图片]",
+            messageType: "图片",
+            localId: event.localId as number | string | undefined,
+            images,
+          });
+          break;
+        }
         case "moments_result":
         case "listener_diag_result": {
           const rid = String(event.requestId ?? "");

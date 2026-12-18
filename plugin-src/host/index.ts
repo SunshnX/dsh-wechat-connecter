@@ -9,7 +9,7 @@
 //   5. A management RPC surface drives the browser settings card.
 
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, existsSync, writeFileSync, copyFileSync, rmSync, createWriteStream } from "node:fs";
+import { mkdirSync, readFileSync, existsSync, writeFileSync, copyFileSync, rmSync, createWriteStream, statSync } from "node:fs";
 import { pipeline } from "node:stream/promises";
 import { Readable } from "node:stream";
 import { createRequire } from "node:module";
@@ -27,7 +27,7 @@ import { deleteMarkdown, listMarkdown, markdownSize, parseWorldbook, readMarkdow
 import { countMemes, loadMemeBook } from "./memes";
 import { humanizeReply, shouldReply } from "./reply";
 import { BridgeProcess, type InboundMessage, type LogLine } from "./bridge";
-import { checkDeps, installDeps, resolvePython, diagnosePywin32, repairPywin32, type DepsProgress } from "./deps";
+import { checkDeps, installDeps, resolvePython, diagnosePywin32, repairPywin32, upgradeWechatauto, rollbackWechatauto, readUpgradeState, WECHATAUTO_VERSION, type DepsProgress } from "./deps";
 import { resolveDshCli, findReleaseAsset, findLatestRelease, compareVersions, type UpdateChannel, downloadTgz, installTgz, currentProfile, profileDir, repairDanglingTgzDeps } from "./updater";
 import { installMemory } from "./memory";
 import { maskSecret } from "./secrets";
@@ -91,6 +91,11 @@ const Config = z
         model: z.string().default(""),
       })
       .default({ provider: "", model: "" }),
+    media: z
+      .object({
+        sendImages: z.boolean().default(true),
+      })
+      .default({ sendImages: true }),
     care: z
       .object({
         enabled: z.boolean().default(false),
@@ -228,6 +233,8 @@ function apply(ctx: any, _config: unknown) {
   let depsInstalling = false;
   let depsResult: { ok: boolean; message: string } | null = null;
   let depsProgress: DepsProgress | null = null;
+  /** wechatauto 升级/回退状态（物理备份 + 自动回退）。 */
+  let upgradeResult: { ok: boolean; message: string; autoRolledBack?: boolean } | null = null;
   // 立即更新状态。
   let updating = false;
   let updateResult: { ok: boolean; message: string } | null = null;
@@ -667,8 +674,9 @@ function apply(ctx: any, _config: unknown) {
   /**
    * 下载朋友圈图片并转成 base64，供多模态消息使用。
    * 只接受 image/*、限制 2MB、10 秒超时；任何失败都返回 null（退化为纯文字提问）。
+   * 返回的字段名是 `mediaType`（驼峰），对齐 DSH 宿主的多模态内容块约定。
    */
-  async function fetchImageAsDataUrl(url: string): Promise<{ media_type: string; data: string } | null> {
+  async function fetchImageAsDataUrl(url: string): Promise<{ mediaType: string; data: string } | null> {
     try {
       if (!/^https?:\/\//i.test(url)) return null;
       const ac = new AbortController();
@@ -680,8 +688,72 @@ function apply(ctx: any, _config: unknown) {
       if (!type.startsWith("image/")) return null;
       const buf = Buffer.from(await res.arrayBuffer());
       if (buf.length === 0 || buf.length > 2 * 1024 * 1024) return null;
-      return { media_type: type, data: buf.toString("base64") };
+      return { mediaType: type, data: buf.toString("base64") };
     } catch {
+      return null;
+    }
+  }
+
+  /** 按魔数判定图片 MIME（不信任扩展名），对齐 dsh-im 的 detectedImageMediaType。 */
+  function detectImageMediaType(data: Buffer): string | null {
+    if (data.length >= 8 && data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47) return "image/png";
+    if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return "image/jpeg";
+    if (data.length >= 6) {
+      const sig = data.subarray(0, 6).toString("ascii");
+      if (sig === "GIF87a" || sig === "GIF89a") return "image/gif";
+    }
+    if (data.length >= 12 && data.subarray(0, 4).toString("ascii") === "RIFF" && data.subarray(8, 12).toString("ascii") === "WEBP") return "image/webp";
+    if (data.length >= 2 && data[0] === 0x42 && data[1] === 0x4d) return "image/bmp";
+    return null;
+  }
+
+  /**
+   * 读本地图片源文件 → base64（供多模态 followup 使用）。
+   * 桥接把微信图片解密落盘后回传路径，这里读字节、按魔数判 MIME、限制 8MB；
+   * 任何失败都返回 null（退化为纯文字，绝不让整轮消息被一张图搞没）。
+   */
+  function localImageAsDataUrl(path: string): { mediaType: string; data: string } | null {
+    try {
+      if (!path || !existsSync(path)) return null;
+      const stat = statSync(path);
+      if (!stat.isFile() || stat.size <= 0 || stat.size > 8 * 1024 * 1024) return null;
+      const buf = readFileSync(path);
+      const mediaType = detectImageMediaType(buf);
+      if (!mediaType) return null;
+      return { mediaType, data: buf.toString("base64") };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 把 base64 图片转成 DSH 0.3 认可的**附件引用块**。
+   *
+   * 关键：DSH 的 UserMessage 图片块必须是 `{ type:"image", attachment: ImageAttachmentRef }`，
+   * 即先经 `ctx.attachments.saveImages()` 把字节持久化、拿到不可变引用；直接塞
+   * `{ type:"image", mediaType, data }` 不会被识别为图片，会被降级成文本（表现为
+   * `@long-text:"{...base64...}"`），模型收到巨型字符串后底层传输失败
+   * （DeepSeek Messages transport failed）。这正是 dsh-im 走附件管线的做法。
+   */
+  async function toImageBlock(img: { mediaType: string; data: string; name?: string }): Promise<any | null> {
+    try {
+      const store = ctx.get?.("attachments") ?? (ctx as any).attachments;
+      if (!store?.saveImages) {
+        log("warn", "DSH 未提供 attachments 服务，图片改为文字占位");
+        return null;
+      }
+      const bytes = Buffer.from(img.data, "base64");
+      if (!bytes.length) return null;
+      const refs = await store.saveImages([{
+        data: new Uint8Array(bytes),
+        mediaType: img.mediaType,
+        name: img.name ?? "image.jpg",
+      }]);
+      const ref = Array.isArray(refs) ? refs[0] : null;
+      if (!ref) return null;
+      return { type: "image", attachment: ref };
+    } catch (error) {
+      log("warn", `图片转附件失败：${String(error)}`);
       return null;
     }
   }
@@ -755,7 +827,7 @@ function apply(ctx: any, _config: unknown) {
       // 顺手看一眼最近的朋友圈，让问候能落到具体的事上（可在设置里关）。
       // 只取最新一条：说多了反而是背流水账。有图就把图一起带过去，模型能真的"看到"。
       let momentText = "";
-      let momentImage: { media_type: string; data: string } | null = null;
+      let momentImage: { mediaType: string; data: string } | null = null;
       if (
         store.config.care?.readMoments !== false
         && store.config.moments?.enabled !== false
@@ -787,27 +859,17 @@ function apply(ctx: any, _config: unknown) {
       }
       const finalPrompt = prompt + momentText;
       await peerScope.run(peer, async () => {
-        // 带图的消息块格式依赖 DSH 版本；万一不吃这个格式，退回纯文字再发一次，
-        // 不能让「多发一张图」把整次主动搭话搞没。
-        const fire = (withImage: boolean) => {
-          const content: any[] = [{ type: "text", text: finalPrompt }];
-          if (withImage && momentImage) {
-            content.push({ type: "image", media_type: momentImage.media_type, data: momentImage.data });
-          }
-          agent.followup({
-            id: randomUUID(),
-            role: "user",
-            content,
-            source: { kind: "user" },
-          });
-        };
-        try {
-          fire(Boolean(momentImage));
-        } catch (error) {
-          if (!momentImage) throw error;
-          log("warn", `朋友圈图片没能随消息发出，改为纯文字：${String(error)}`);
-          fire(false);
-        }
+        // 朋友圈图片同样必须先存成 DSH 附件引用，再放 image 块；
+        // 附件化失败就退回纯文字，不能让「多发一张图」把整次主动搭话搞没。
+        const imageBlock = momentImage ? await toImageBlock(momentImage) : null;
+        const content: any[] = [{ type: "text", text: finalPrompt }];
+        if (imageBlock) content.push(imageBlock);
+        agent.followup({
+          id: randomUUID(),
+          role: "user",
+          content,
+          source: { kind: "user" },
+        });
         return withTimeout(agent.whenIdle(), 120_000);
       }).catch(() => {
         logger.warn(`[${name}] 主动搭话 ${peer} 等待超时，跳过`);
@@ -1123,10 +1185,28 @@ function apply(ctx: any, _config: unknown) {
       const turnLore = buildTurnLore(store.config, baseText);
       const inboundText = turnLore ? `${baseText}\n\n${turnLore}` : baseText;
       const before = assistantCount(agent);
+
+      // 图片直传（对齐 dsh-im）：桥接已把微信图片源文件解密落盘，路径随消息带过来。
+      // 关键：必须先经 attachments.saveImages() 存成 DSH 附件引用，再以
+      // `{ type:"image", attachment: ref }` 投递；直接塞 base64 会被降级成文本，
+      // 导致模型传输失败（DeepSeek Messages transport failed）。
+      const imageInputs = store.config.media?.sendImages !== false && Array.isArray(msg.images) && msg.images.length
+        ? (msg.images as string[]).map(localImageAsDataUrl).filter((x): x is { mediaType: string; data: string } => Boolean(x))
+        : [];
+      // 先把图片转成附件引用块（异步，可能失败）；失败则退回纯文字。
+      const imageBlocks: any[] = [];
+      for (const img of imageInputs) {
+        const block = await toImageBlock(img);
+        if (block) imageBlocks.push(block);
+      }
+      if (imageInputs.length && !imageBlocks.length) {
+        log("warn", `图片附件化失败，本轮改为纯文字（仍保留「[图片]」占位）`);
+      }
+      const content: any[] = [{ type: "text", text: inboundText }, ...imageBlocks];
       agent.followup({
         id: randomUUID(),
         role: "user",
-        content: [{ type: "text", text: inboundText }],
+        content,
         source: { kind: "user" },
       });
 
@@ -1225,6 +1305,7 @@ function apply(ctx: any, _config: unknown) {
       content: parts.filter((p) => p.trim()).join("\n"),
       prebuilt: parts.filter((p) => p.trim()).join("\n"),
       localId: run.map((m) => m.localId).filter(Boolean).join("|"),
+      images: run.flatMap((m) => m.images ?? []),
     };
   }
 
@@ -1350,6 +1431,16 @@ function apply(ctx: any, _config: unknown) {
   }
 
   bridge.onMessage = handleInbound;
+
+  // 图片由微信客户端异步导出成功后补投：走和普通消息一样的队列/拟人化/投递链路，
+  // 让用户看到模型对这张图的回应。补投消息正文为空占位，图片作为多模态块附上。
+  bridge.onImageReady = (msg: InboundMessage) => {
+    if (!store.config.enabled || !store.config.media?.sendImages) return;
+    if (!msg.username || !msg.images?.length) return;
+    log("info", `图片导出完成，补投到 ${msg.username}：${truncate(msg.content || "[图片]")}`);
+    const peerType: PeerType = msg.username.endsWith("@chatroom") ? "group" : "contact";
+    enqueueProcess(msg.username, peerType, msg);
+  };
 
   /** 从 DSH 凭据文件里捞 DeepSeek 相关的 secret/token（.credentials.yaml）。 */
   function readDshCredentialFile(): string {
@@ -1493,7 +1584,7 @@ function apply(ctx: any, _config: unknown) {
     if (asr.enabled && !asr.apiKey) {
       logger.warn(`[${name}] 语音识别未配置 API Key：请在设置页填写，或确认 DSH 已配置 DeepSeek Key`);
     }
-    bridge.start(resolved.python, asr);
+    bridge.start(resolved.python, asr, join(dataDir, "media"));
     return { ok: true, message: "桥接启动中…", python: resolved.python };
   }
 
@@ -1785,6 +1876,8 @@ function apply(ctx: any, _config: unknown) {
               depsInstalling,
               depsResult,
               depsProgress,
+              upgradeState: readUpgradeState(dataDir),
+              upgradeResult,
               updating,
               updateProgress,
               updateResult,
@@ -1908,6 +2001,55 @@ function apply(ctx: any, _config: unknown) {
             } catch { /* ignore */ }
           });
           return { ok: true, value: { running: true, message: "依赖安装已开始。" } };
+        }
+        case "bridge.deps.upgradeState": {
+          return { ok: true, value: { state: readUpgradeState(dataDir), targetVersion: WECHATAUTO_VERSION } };
+        }
+        case "bridge.deps.upgrade": {
+          if (depsInstalling) return fail("busy", "依赖操作进行中，请稍候。");
+          depsInstalling = true;
+          upgradeResult = null;
+          depsProgress = { percent: -1, phase: "准备升级", line: "", done: false };
+          // 升级前停桥接，避免占用正在被替换的 .py / .pyd 文件。
+          const wasRunning = bridge.status === "running";
+          if (wasRunning) stopBridge();
+          void upgradeWechatauto(
+            store.config, dataDir,
+            (line) => { if (line) logger.debug(`[${name}][upgrade] ${line}`); },
+            (p) => { depsProgress = p; },
+          ).then(async (result) => {
+            upgradeResult = result;
+            depsResult = { ok: result.ok, message: result.message };
+            depsInstalling = false;
+            log("info", `[${name}] wechatauto 升级：${result.message}`);
+            // 升级成功且原本在跑 → 重启桥接（新版本生效）；回退后同样拉起。
+            if (wasRunning && result.ok) {
+              try { await startBridge(); } catch { /* ignore */ }
+            }
+          });
+          return { ok: true, value: { running: true, message: "升级已开始，完成后自动校验；失败会自动回退。" } };
+        }
+        case "bridge.deps.rollback": {
+          if (depsInstalling) return fail("busy", "依赖操作进行中，请稍候。");
+          depsInstalling = true;
+          upgradeResult = null;
+          depsProgress = { percent: -1, phase: "准备回退", line: "", done: false };
+          const wasRunning = bridge.status === "running";
+          if (wasRunning) stopBridge();
+          void rollbackWechatauto(
+            store.config, dataDir,
+            (line) => { if (line) logger.debug(`[${name}][rollback] ${line}`); },
+            (p) => { depsProgress = p; },
+          ).then(async (result) => {
+            upgradeResult = result;
+            depsResult = { ok: result.ok, message: result.message };
+            depsInstalling = false;
+            log("info", `[${name}] wechatauto 回退：${result.message}`);
+            if (wasRunning && result.ok) {
+              try { await startBridge(); } catch { /* ignore */ }
+            }
+          });
+          return { ok: true, value: { running: true, message: "回退已开始。" } };
         }
         case "config.get": {
           return { ok: true, value: sanitizeConfig(store.config) };

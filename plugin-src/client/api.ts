@@ -58,6 +58,8 @@ export interface BridgeStatus {
   depsInstalling: boolean;
   depsResult: { ok: boolean; message: string } | null;
   depsProgress: { percent: number; phase: string; line: string; done: boolean } | null;
+  upgradeState?: { status: string; fromVersion: string; toVersion: string; installedVersion: string; backupPath: string | null; message: string; updatedAt: number };
+  upgradeResult?: { ok: boolean; message: string; autoRolledBack?: boolean } | null;
   updating: boolean;
   updateProgress: { percent: number; phase: string; line: string; done: boolean } | null;
   memesDownloading?: boolean;
@@ -75,6 +77,8 @@ export interface Config {
   botName: string;
   account: string;
   model: { provider: string; model: string };
+  /** 媒体消息处理。 */
+  media?: { sendImages: boolean };
   /** 插件为微信会话新建 agent 时挂载的 Agent 预设 id（DSH 0.3+）；空=不挂。 */
   agentPreset?: string;
   workspace: string;
@@ -284,6 +288,21 @@ export class Api {
   }
   repairPywin32(): Promise<{ running: boolean; message: string }> {
     return this.call("bridge.deps.repairPywin32");
+  }
+  /** 升级 wechatauto 到目标版本（升级前自动物理备份，失败自动回退）。 */
+  upgradeDeps(): Promise<{ running: boolean; message: string }> {
+    return this.call("bridge.deps.upgrade");
+  }
+  /** 回退 wechatauto 到升级前版本（物理备份优先）。 */
+  rollbackDeps(): Promise<{ running: boolean; message: string }> {
+    return this.call("bridge.deps.rollback");
+  }
+  upgradeState(): Promise<{ state: {
+    status: "never" | "upgraded" | "rolled_back" | "in_progress" | "failed";
+    fromVersion: string; toVersion: string; installedVersion: string;
+    backupPath: string | null; message: string; updatedAt: number;
+  }; targetVersion: string }> {
+    return this.call("bridge.deps.upgradeState");
   }
   sendActive(peer: string, text: string): Promise<{ sent: boolean }> {
     return this.call("bridge.sendActive", { peer, text });

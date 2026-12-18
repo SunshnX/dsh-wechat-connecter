@@ -236,6 +236,8 @@ export function WechatPanel(props: { api: Api }) {
   const [notice, setNotice] = React.useState<{ kind: "error" | "success"; text: string } | null>(null);
   const [depsInstalling, setDepsInstalling] = React.useState(false);
   const [depsInfo, setDepsInfo] = React.useState<any>(null);
+  // wechatauto 升级/回退状态（含升级前备份信息）。
+  const [upgradeInfo, setUpgradeInfo] = React.useState<any>(null);
   const [updateResult, setUpdateResult] = React.useState<any>(null);
   // 更新通道：stable=正式版（只取非预发布），prerelease=开发版（含预发布，默认）。
   const [updateChannel, setUpdateChannel] = React.useState<UpdateChannel>("prerelease");
@@ -296,6 +298,10 @@ export function WechatPanel(props: { api: Api }) {
       setConfig(s.config);
       setDepsInstalling(s.depsInstalling);
       setDepsProgress(s.depsProgress ?? null);
+      if (s.upgradeState) setUpgradeInfo(s.upgradeState);
+      if (s.upgradeResult && !s.depsInstalling) {
+        setNotice({ kind: s.upgradeResult.ok ? "success" : "error", text: s.upgradeResult.message });
+      }
       setUpdating(Boolean(s.updating));
       setUpdateProgress(s.updateProgress ?? null);
       setMemesStatus({
@@ -575,6 +581,43 @@ export function WechatPanel(props: { api: Api }) {
           )
         : null,
       installProgress,
+
+      // -- wechatauto 升级 / 回退 --
+      h("div", { className: "wc-section" },
+        h("div", { className: "wc-card-title" }, "wechatauto 升级 / 回退"),
+        h("p", { className: "wc-hint" },
+          "1.3.0.10 新增 kvcomm 离线派生图片密钥，收图不再依赖扫微信内存。升级前会自动物理备份，失败自动回退；升级后可一键回到升级前版本。"),
+        upgradeInfo?.state
+          ? h("p", { className: "wc-hint" },
+              `当前：${upgradeInfo.state.installedVersion || depsInfo?.wechatautoVersion || "—"} ｜ 目标：${upgradeInfo.targetVersion || "1.3.0.10"} ｜ 备份：${upgradeInfo.state.fromVersion || "无"}`)
+          : null,
+        upgradeInfo?.state?.message
+          ? h("p", {
+              className: upgradeInfo.state.status === "failed" ? "wc-error" : "wc-hint",
+            }, upgradeInfo.state.message)
+          : null,
+        h(
+          "div",
+          { className: "wc-actions" },
+          h("button", {
+            className: "wc-btn wc-btn-primary",
+            disabled: busy || depsInstalling,
+            title: "升级到 1.3.0.10（升级前物理备份，失败自动回退）",
+            onClick: () => run(() => api.upgradeDeps()),
+          }, depsInstalling ? "处理中…" : "升级到 1.3.0.10"),
+          h("button", {
+            className: "wc-btn",
+            disabled: busy || depsInstalling || !upgradeInfo?.state?.backupPath,
+            title: "回退到升级前的版本（从物理备份精确还原）",
+            onClick: () => run(() => api.rollbackDeps()),
+          }, "回退到升级前版本"),
+          h("button", {
+            className: "wc-btn",
+            disabled: busy || depsInstalling,
+            onClick: () => run(() => api.upgradeState().then(setUpgradeInfo)),
+          }, "刷新状态"),
+        ),
+      ),
     ),
 
     // -- 账号设置（bridge tab）--
@@ -629,6 +672,12 @@ export function WechatPanel(props: { api: Api }) {
       h("div", { className: "wc-card-title" }, "回复设置"),
       h(SettingRow, { title: "启动 DSH 自动启动桥接", desc: "打开 DSH 后自动拉起 Python 桥接进程", checked: config.autoStart, onChange: (v) => patch({ autoStart: v }) }),
       h(SettingRow, { title: "定时任务投递", desc: "定时/计划任务在绑定会话里的回复也发到微信", checked: config.scheduledDelivery, onChange: (v) => patch({ scheduledDelivery: v }) }),
+      h(SettingRow, {
+        title: "把图片发给模型看",
+        desc: "收到图片时下载并保留源文件，作为图片直接投给多模态模型分析（需要视觉模型；失败自动退回「[图片]」文字）",
+        checked: config.media?.sendImages ?? true,
+        onChange: (v) => patch({ media: { ...(config.media ?? { sendImages: true }), sendImages: v } } as any),
+      }),
       h(SettingRow, {
         title: "语音转文字",
         desc: voiceCred.source === "manual"
