@@ -51,6 +51,49 @@ function isClosePunct(ch: string): boolean {
   return "）)】]》”\"’'」』".includes(ch);
 }
 
+/** 省略号/波浪号这类「连续相同标点」：算一个整体，别把「……」切成「…」「…」。 */
+const ELLIPSIS_RUN = /[.…~～]/;
+
+function isPunctChar(ch: string): boolean {
+  return /[，,、;；。！？!?…~～.：:、“”‘’'"（）()【】\[\]《》]/.test(ch) && !/[0-9a-zA-Z]/.test(ch);
+}
+
+/**
+ * 最后手段硬换行：优先断在空白，其次断在标点前后；但**绝不在连续相同标点
+ * 中间切**（例如「……」“......”“===”）。找不到安全断点才按 max 硬切。
+ */
+function hardWrap(text: string, max: number): string[] {
+  const out: string[] = [];
+  let i = 0;
+  const len = text.length;
+  while (i < len) {
+    if (len - i <= max) {
+      out.push(text.slice(i));
+      break;
+    }
+    const cut = i + max;
+    let bestSpace = -1;
+    let bestPunct = -1;
+    for (let j = cut; j > i; j--) {
+      const prev = text[j - 1];
+      const next = text[j];
+      // 连续相同标点中间不切。
+      if (prev === next && isPunctChar(prev)) continue;
+      if (/\s/.test(prev) || /\s/.test(next)) {
+        bestSpace = j;
+        break;
+      }
+      if ((isPunctChar(prev) || isPunctChar(next)) && bestPunct < 0) bestPunct = j;
+    }
+    let end = cut;
+    if (bestSpace > 0) end = bestSpace;
+    else if (bestPunct > 0) end = bestPunct;
+    out.push(text.slice(i, end));
+    i = end;
+  }
+  return out;
+}
+
 /**
  * Split a long reply into short bubbles.
  *
@@ -69,11 +112,20 @@ export function splitIntoBubbles(text: string, maxChars: number): string[] {
   const segments: string[] = [];
   let depth = 0;
   let current = "";
-  for (const ch of raw) {
+  const chars = Array.from(raw);
+  for (let idx = 0; idx < chars.length; idx++) {
+    const ch = chars[idx];
     current += ch;
     if (isOpenPunct(ch)) depth += 1;
     else if (isClosePunct(ch)) depth = Math.max(0, depth - 1);
     if (depth === 0 && SENTENCE_END.test(ch)) {
+      // 连续的省略号/波浪号当做一个整体，别拆成「…」「…」两条。
+      let j = idx + 1;
+      while (j < chars.length && ELLIPSIS_RUN.test(chars[j]) && chars[j] === ch) {
+        current += chars[j];
+        j += 1;
+      }
+      idx = j - 1;
       const seg = current.trim();
       if (seg) segments.push(seg);
       current = "";
@@ -106,10 +158,7 @@ export function splitIntoBubbles(text: string, maxChars: number): string[] {
       if (part.length <= max) {
         bubbles.push(part);
       } else {
-        // Hard-wrap as a last resort.
-        for (let i = 0; i < part.length; i += max) {
-          bubbles.push(part.slice(i, i + max));
-        }
+        bubbles.push(...hardWrap(part, max));
       }
     }
   }

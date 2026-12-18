@@ -106,3 +106,25 @@ def parse_appmsg(content: str) -> str | None:
         return title[:120]
 
     return None
+
+
+def detect_media_placeholder(content: str, msg_type: str | None = None) -> str | None:
+    """媒体消息（图片/视频/表情）→ 可读占位符；非媒体返回 None。
+
+    wechatauto 会把图片/视频/表情的原始 XML 直接塞进 content（图片带 aeskey、
+    cdnthumburl 等一大串 CDN 参数），模型根本读不懂，还会带着时间戳污染上下文。
+    这里统一换成占位符，模型据此判断「对方发了张图/视频/表情」即可。
+    """
+    raw = str(content or "")
+    if not raw.strip():
+        return None
+    low = raw.lower()
+    t = str(msg_type or "")
+    is_xml = "<msg" in low or "<?xml" in low
+    if t == "图片" or (is_xml and "<img" in low and ("aeskey" in low or "cdnthumb" in low)):
+        return "[图片]"
+    if t == "视频" or (is_xml and "<videomsg" in low):
+        return "[视频]"
+    if t == "表情" or (is_xml and "<emoji" in low):
+        return "[表情]"
+    return None

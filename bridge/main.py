@@ -386,6 +386,17 @@ class WeChatRuntime:
                 except Exception as exc:  # noqa: BLE001
                     log("warn", f"语音识别异常：{exc}")
 
+            # 图片/视频/表情：原始 XML 换成可读占位符，别把 CDN XML 当正文发给模型。
+            if content:
+                try:
+                    from link import detect_media_placeholder
+                    placeholder = detect_media_placeholder(content, msg_type)
+                    if placeholder is not None:
+                        content = placeholder
+                        log("info", f"媒体消息（{username}）→ {placeholder}")
+                except Exception as exc:  # noqa: BLE001
+                    log("warn", f"媒体占位符处理异常：{exc}")
+
             # 链接/卡片/小程序/群邀请/引用（类型 49 appmsg XML）→ 解析成可读文本。
             if msg_type in ("文件/链接/卡片",) and content:
                 try:

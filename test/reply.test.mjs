@@ -82,3 +82,27 @@ test("空回复返回空数组", async () => {
   const { humanizeReply } = await loadReply();
   assert.deepEqual(humanizeReply(cfg, "   ", ""), []);
 });
+
+test("拆分长回复时不能把「……」切成两个「…」", async () => {
+  const { splitIntoBubbles } = await loadReply();
+  // 整句只有省略号时，应保持一个气泡，而不是「…」「…」两条。
+  assert.deepEqual(splitIntoBubbles("………………", 120), ["………………"]);
+  assert.deepEqual(splitIntoBubbles("嗯……", 120), ["嗯……"]);
+});
+
+test("拆分长回复时不能把「......」拆成两个「...」", async () => {
+  const { splitIntoBubbles } = await loadReply();
+  // 6 个 ASCII 点必须落在同一条气泡里，哪怕它正好横跨硬换行边界。
+  const bubbles = splitIntoBubbles("这是一句特别长特别长特别长没有任何标点的话用来把省略号顶到边界上......收尾", 30);
+  const anySplit = bubbles.some((b) => /\.{1,5}$/.test(b) && bubbles.some((x) => /^\.+/.test(x) && x !== b));
+  assert.equal(anySplit, false, `省略号被拆开：${JSON.stringify(bubbles)}`);
+  // 完整 6 个点至少在某一条气泡里连在一起。
+  assert.ok(bubbles.some((b) => b.includes("......")), `「......」没保持完整：${JSON.stringify(bubbles)}`);
+});
+
+test("硬换行不拆开连续相同标点", async () => {
+  const { splitIntoBubbles } = await loadReply();
+  const bubbles = splitIntoBubbles("AAAAAAAA......BBBBBBBB", 8);
+  // 6 个点必须连在一条气泡里。
+  assert.ok(bubbles.some((b) => b.includes("......")), `点被拆开：${JSON.stringify(bubbles)}`);
+});
