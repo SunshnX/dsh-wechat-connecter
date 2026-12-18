@@ -35,6 +35,8 @@ export interface InboundMessage {
   createTime?: number;
   /** 合并多条消息时预拼好的入站文本（processMessage 直接用，不再二次拼装）。 */
   prebuilt?: string;
+  /** 图片源文件本地路径（桥接已解密落盘）；宿主侧读成 base64 再投给模型。 */
+  images?: string[];
 }
 
 export interface BridgeEvent {
@@ -101,7 +103,7 @@ export class BridgeProcess {
     this.pushLog(level, text);
   }
 
-  start(pythonPath: string, asr?: AsrRuntimeConfig): void {
+  start(pythonPath: string, asr?: AsrRuntimeConfig, mediaDir?: string): void {
     if (this.child) return;
     this.setStatus("starting");
     const configJson = JSON.stringify({
@@ -110,8 +112,10 @@ export class BridgeProcess {
       botName: this.config.botName,
       account: (this.config as any).account ?? "",
       voiceRecognition: this.config.voiceRecognition,
+      sendImages: (this.config as any).media?.sendImages ?? true,
       asr: asr ?? null,
       bridgeDir: this.bridgeDir,
+      mediaDir: mediaDir ?? "",
     });
 
     let child: ChildProcess;

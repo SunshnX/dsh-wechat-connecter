@@ -630,6 +630,12 @@ export function WechatPanel(props: { api: Api }) {
       h(SettingRow, { title: "启动 DSH 自动启动桥接", desc: "打开 DSH 后自动拉起 Python 桥接进程", checked: config.autoStart, onChange: (v) => patch({ autoStart: v }) }),
       h(SettingRow, { title: "定时任务投递", desc: "定时/计划任务在绑定会话里的回复也发到微信", checked: config.scheduledDelivery, onChange: (v) => patch({ scheduledDelivery: v }) }),
       h(SettingRow, {
+        title: "把图片发给模型看",
+        desc: "收到图片时下载并保留源文件，作为图片直接投给多模态模型分析（需要视觉模型；失败自动退回「[图片]」文字）",
+        checked: config.media?.sendImages ?? true,
+        onChange: (v) => patch({ media: { ...(config.media ?? { sendImages: true }), sendImages: v } } as any),
+      }),
+      h(SettingRow, {
         title: "语音转文字",
         desc: voiceCred.source === "manual"
           ? "已填写 API Key，对方发的语音会识别成文字"

@@ -107,6 +107,10 @@ def main() -> int:
     poll_interval = float(config.get("pollInterval", 0.5))
     bot_name = str(config.get("botName", ""))
     voice_recognition = bool(config.get("voiceRecognition", True))
+    send_images = bool(config.get("sendImages", True))
+    media_dir = str(config.get("mediaDir", "") or "").strip()
+    if not media_dir:
+        media_dir = os.path.join(os.path.expanduser("~"), ".dsh", "dsh-wechat-connecter", "media")
 
     log("info", "桥接启动，正在导入 wechatauto…")
     try:
@@ -143,7 +147,8 @@ def main() -> int:
     voice_configure(config.get("asr"))
 
     runtime = WeChatRuntime(db, send_mode=send_mode, bot_name=bot_name,
-                            voice_recognition=voice_recognition)
+                            voice_recognition=voice_recognition,
+                            send_images=send_images, media_dir=media_dir)
     runtime.start_listener(interval=poll_interval)
     log("info", f"监听器已启动（间隔 {poll_interval}s，发送模式 {send_mode}）")
     if voice_recognition and (config.get("asr") or {}).get("enabled"):
@@ -283,11 +288,14 @@ class WeChatRuntime:
     """Owns the DB Listener and the send path."""
 
     def __init__(self, db, send_mode: str = "auto", bot_name: str = "",
-                 voice_recognition: bool = True):
+                 voice_recognition: bool = True, send_images: bool = True,
+                 media_dir: str = ""):
         self.db = db
         self.send_mode = send_mode
         self.bot_name = bot_name
         self.voice_recognition = voice_recognition
+        self.send_images = send_images
+        self.media_dir = media_dir
         self._listener = None
         self._send_lock = threading.Lock()
         self._gui = None
@@ -344,6 +352,28 @@ class WeChatRuntime:
         except Exception as exc:  # noqa: BLE001
             log("warn", f"检查消息水位异常：{exc}")
 
+    def _download_image(self, username: str, local_id, shard) -> str | None:
+        """下载并解密一条图片消息，返回落盘绝对路径；失败/无本地副本返回 None。
+
+        图片在本地最多三档：原图（_h.dat，点过「查看原图」才有）、微信默认下发的
+        压缩版（.dat）、缩略图（_t.dat）。用 tier="best" 按原图 > 压缩版 > 缩略图取，
+        并把档位标在文件名上；解密依赖 wechatauto 自动派生 aes/xor 密钥。
+        """
+        try:
+            os.makedirs(self.media_dir, exist_ok=True)
+            from wechatauto.media import MediaDownloader
+            dl = MediaDownloader(self.db, save_dir=self.media_dir)
+            path = dl.download_image(
+                username, int(local_id), tier="best", shard=(shard or None))
+            if path:
+                log("info", f"图片已下载（{username}/{local_id}）：{path}")
+            else:
+                log("debug", f"图片未取到本地副本（{username}/{local_id}），退回「[图片]」占位")
+            return path
+        except Exception as exc:  # noqa: BLE001
+            log("warn", f"下载图片失败（{username}/{local_id}）：{exc}")
+            return None
+
     def _on_message(self, msg: dict, _listener) -> None:
         """Listener callback: `msg` dict 字段（wechatauto 1.3.0.2）：
         local_id / type(中文名，如"文本") / sender_id(数字 rowid，非 wxid) /
@@ -387,6 +417,7 @@ class WeChatRuntime:
                     log("warn", f"语音识别异常：{exc}")
 
             # 图片/视频/表情：原始 XML 换成可读占位符，别把 CDN XML 当正文发给模型。
+            images: list[str] = []
             if content:
                 try:
                     from link import detect_media_placeholder
@@ -394,6 +425,13 @@ class WeChatRuntime:
                     if placeholder is not None:
                         content = placeholder
                         log("info", f"媒体消息（{username}）→ {placeholder}")
+                        # 图片直传：把真正的图片源文件解密落盘，路径随消息带出去，
+                        # 让模型能真的"看"图，而不是只看「[图片]」三个字。
+                        if placeholder == "[图片]" and self.send_images:
+                            p = self._download_image(
+                                username, msg.get("local_id"), msg.get("shard"))
+                            if p:
+                                images.append(p)
                 except Exception as exc:  # noqa: BLE001
                     log("warn", f"媒体占位符处理异常：{exc}")
 
@@ -429,6 +467,7 @@ class WeChatRuntime:
                 messageType=str(msg_type or ""),
                 localId=msg.get("local_id"),
                 createTime=msg.get("create_time"),
+                images=images,
             )
         except Exception as exc:  # noqa: BLE001
             log("error", f"处理消息回调异常：{exc}")

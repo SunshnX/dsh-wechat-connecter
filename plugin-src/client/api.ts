@@ -75,6 +75,8 @@ export interface Config {
   botName: string;
   account: string;
   model: { provider: string; model: string };
+  /** 媒体消息处理。 */
+  media?: { sendImages: boolean };
   /** 插件为微信会话新建 agent 时挂载的 Agent 预设 id（DSH 0.3+）；空=不挂。 */
   agentPreset?: string;
   workspace: string;

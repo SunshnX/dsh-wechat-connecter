@@ -9,7 +9,7 @@
 //   5. A management RPC surface drives the browser settings card.
 
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, existsSync, writeFileSync, copyFileSync, rmSync, createWriteStream } from "node:fs";
+import { mkdirSync, readFileSync, existsSync, writeFileSync, copyFileSync, rmSync, createWriteStream, statSync } from "node:fs";
 import { pipeline } from "node:stream/promises";
 import { Readable } from "node:stream";
 import { createRequire } from "node:module";
@@ -91,6 +91,11 @@ const Config = z
         model: z.string().default(""),
       })
       .default({ provider: "", model: "" }),
+    media: z
+      .object({
+        sendImages: z.boolean().default(true),
+      })
+      .default({ sendImages: true }),
     care: z
       .object({
         enabled: z.boolean().default(false),
@@ -686,6 +691,36 @@ function apply(ctx: any, _config: unknown) {
     }
   }
 
+  const IMAGE_MIME: Record<string, string> = {
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    png: "image/png",
+    gif: "image/gif",
+    webp: "image/webp",
+    bmp: "image/bmp",
+  };
+
+  /**
+   * 读本地图片源文件 → base64（供多模态 followup 使用）。
+   * 桥接把微信图片解密落盘后回传路径，这里按扩展名判 MIME、限制 8MB；
+   * 任何失败都返回 null（退化为纯文字，绝不让整轮消息被一张图搞没）。
+   */
+  function localImageAsDataUrl(path: string): { media_type: string; data: string } | null {
+    try {
+      if (!path || !existsSync(path)) return null;
+      const stat = statSync(path);
+      if (!stat.isFile() || stat.size <= 0) return null;
+      if (stat.size > 8 * 1024 * 1024) return null;
+      const ext = String(path.split(".").pop() ?? "").toLowerCase();
+      const media_type = IMAGE_MIME[ext];
+      if (!media_type) return null;
+      const data = readFileSync(path).toString("base64");
+      return { media_type, data };
+    } catch {
+      return null;
+    }
+  }
+
   /** 把一条回复按人设规则拆气泡、加打字延迟、逐条发送（微信消息与定时投递共用）。 */
   async function sendBubbles(peer: string, replyText: string, inboundText: string, tag = "回复") {
     const bubbles = humanizeReply(store.config, replyText, inboundText);
@@ -1123,12 +1158,37 @@ function apply(ctx: any, _config: unknown) {
       const turnLore = buildTurnLore(store.config, baseText);
       const inboundText = turnLore ? `${baseText}\n\n${turnLore}` : baseText;
       const before = assistantCount(agent);
-      agent.followup({
-        id: randomUUID(),
-        role: "user",
-        content: [{ type: "text", text: inboundText }],
-        source: { kind: "user" },
-      });
+
+      // 图片直传：桥接已把微信图片源文件解密落盘，路径随消息带过来。这里读成
+      // base64，作为多模态内容块随本轮一起投给模型，让模型真正"看"图（而不是
+      // 只看「[图片]」三个字）。开关关闭 / 读取失败 / 模型不吃多模态时退回纯文字。
+      const images = store.config.media?.sendImages !== false && Array.isArray(msg.images) && msg.images.length
+        ? (msg.images as string[]).map(localImageAsDataUrl).filter((x): x is { media_type: string; data: string } => Boolean(x))
+        : [];
+      const fireFollowup = (withImages: boolean) => {
+        const content: any[] = [{ type: "text", text: inboundText }];
+        if (withImages) {
+          for (const img of images) {
+            content.push({ type: "image", media_type: img.media_type, data: img.data });
+          }
+        }
+        agent.followup({
+          id: randomUUID(),
+          role: "user",
+          content,
+          source: { kind: "user" },
+        });
+      };
+      if (images.length) {
+        try {
+          fireFollowup(true);
+        } catch (error) {
+          log("warn", `图片没能随消息发给模型，改为纯文字：${String(error)}`);
+          fireFollowup(false);
+        }
+      } else {
+        fireFollowup(false);
+      }
 
       try {
         await withTimeout(agent.whenIdle(), 180_000);
@@ -1225,6 +1285,7 @@ function apply(ctx: any, _config: unknown) {
       content: parts.filter((p) => p.trim()).join("\n"),
       prebuilt: parts.filter((p) => p.trim()).join("\n"),
       localId: run.map((m) => m.localId).filter(Boolean).join("|"),
+      images: run.flatMap((m) => m.images ?? []),
     };
   }
 
@@ -1493,7 +1554,7 @@ function apply(ctx: any, _config: unknown) {
     if (asr.enabled && !asr.apiKey) {
       logger.warn(`[${name}] 语音识别未配置 API Key：请在设置页填写，或确认 DSH 已配置 DeepSeek Key`);
     }
-    bridge.start(resolved.python, asr);
+    bridge.start(resolved.python, asr, join(dataDir, "media"));
     return { ok: true, message: "桥接启动中…", python: resolved.python };
   }
 
