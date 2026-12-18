@@ -85,12 +85,6 @@ export interface ModelConfig {
   model: string;
 }
 
-/** 媒体消息（图片等）处理。 */
-export interface MediaConfig {
-  /** 收到图片时下载并保留源文件，作为图片直接投给多模态模型；关闭则只用「[图片]」占位。 */
-  sendImages: boolean;
-}
-
 export interface VoiceConfig {
   /** 是否启用语音转文字。 */
   enabled: boolean;
@@ -172,8 +166,6 @@ export interface WechatConnecterConfig {
   account: string;
   /** 模型路由：空 = 跟随默认模型。 */
   model: ModelConfig;
-  /** 媒体消息（图片等）处理。 */
-  media: MediaConfig;
   /** 插件自动新建会话时挂载的 Agent 预设 id（DSH 0.3+，如 "chat"）；空 = 不挂。 */
   agentPreset: string;
   /**
@@ -232,7 +224,6 @@ export function defaultConfig(): WechatConnecterConfig {
     botName: "",
     account: "",
     model: { provider: "", model: "" },
-    media: { sendImages: true },
     agentPreset: "",
     workspace: "",
     scheduledDelivery: true,
@@ -298,7 +289,6 @@ export function normalizeConfig(input: unknown): WechatConnecterConfig {
     ...base,
     ...u,
     model: { ...base.model, ...(isObj(u.model) ? u.model : {}) },
-    media: { ...base.media, ...(isObj(u.media) ? u.media : {}) },
     private: { ...base.private, ...(isObj(u.private) ? u.private : {}) },
     group: { ...base.group, ...(isObj(u.group) ? u.group : {}) },
     humanize: { ...base.humanize, ...(isObj(u.humanize) ? u.humanize : {}) },
