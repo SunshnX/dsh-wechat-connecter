@@ -1168,6 +1168,19 @@ export function WechatPanel(props: { api: Api }) {
             onChange: (e: any) => patch({ care: { ...config.care, quietAfterMinutes: Math.max(0, Number(e.target.value) || 0) } } as any),
           }),
         ),
+        h(
+          "div",
+          { className: "wc-field" },
+          h("span", { className: "wc-label" }, "轮询间隔（分钟）"),
+          h("input", {
+            className: "wc-input",
+            type: "number",
+            min: 1,
+            max: 1440,
+            value: config.care?.pollMinutes ?? 10,
+            onChange: (e: any) => patch({ care: { ...config.care, pollMinutes: Math.max(1, Math.min(1440, Number(e.target.value) || 1)) } } as any),
+          }),
+        ),
       ),
       h(
         "div",
@@ -1179,7 +1192,7 @@ export function WechatPanel(props: { api: Api }) {
           onChange: (e: any) => patch({ care: { ...config.care, targets: e.target.value.split(/[,，]/).map((s: string) => s.trim()).filter(Boolean) } } as any),
         }),
       ),
-      h("p", { className: "wc-hint" }, "每 5 分钟轮询一次：时间窗内、距上次超过间隔、未超每日上限、对方不在静默期时，才会触发一次，由模型决定发什么（回复「(跳过)」则不发）。"),
+      h("p", { className: "wc-hint" }, `每 ${config.care?.pollMinutes ?? 10} 分钟轮询一次：时间窗内、距上次超过间隔、未超每日上限、对方不在静默期时，才会触发一次，由模型决定发什么（回复「(跳过)」则不发）。`),
       h(
         "div",
         { className: "wc-actions" },

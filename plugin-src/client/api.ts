@@ -136,6 +136,8 @@ export interface Config {
     enabled: boolean;
     windows: string[];
     everyMinutes: number;
+    /** 轮询间隔（分钟）：多久检查一次是否该主动搭话。 */
+    pollMinutes?: number;
     jitterMinutes: number;
     maxPerDay: number;
     quietAfterMinutes: number;

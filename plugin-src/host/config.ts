@@ -130,6 +130,8 @@ export interface CareConfig {
   windows: string[];
   /** 最小间隔（分钟）。 */
   everyMinutes: number;
+  /** 轮询间隔（分钟）：定时器多久检查一次是否该主动搭话。设大点可减少无效轮询。 */
+  pollMinutes: number;
   /** 稳定抖动（分钟）。 */
   jitterMinutes: number;
   /** 每日主动搭话上限。 */
@@ -248,7 +250,7 @@ export function defaultConfig(): WechatConnecterConfig {
       maxSeconds: 120,
     },
     memory: { enabled: true, inject: true, layered: true, scopeMode: "conversation", injectMaxChars: 8000, maxBytes: 1024 * 1024, order: 0.5 },
-    care: { enabled: false, windows: ["09:00-23:00"], everyMinutes: 90, jitterMinutes: 25, maxPerDay: 6, quietAfterMinutes: 20, readMoments: true, readMomentsLimit: 3, targets: [] },
+    care: { enabled: false, windows: ["09:00-23:00"], everyMinutes: 90, pollMinutes: 10, jitterMinutes: 25, maxPerDay: 6, quietAfterMinutes: 20, readMoments: true, readMomentsLimit: 3, targets: [] },
     moments: { enabled: true, autoRead: false, readIntervalMin: 30 },
     private: {
       enabled: true,

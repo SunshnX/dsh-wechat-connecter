@@ -101,6 +101,7 @@ const Config = z
         enabled: z.boolean().default(false),
         windows: z.array(z.string()).default(["09:00-23:00"]),
         everyMinutes: z.number().default(90),
+        pollMinutes: z.number().default(10),
         jitterMinutes: z.number().default(25),
         maxPerDay: z.number().default(6),
         quietAfterMinutes: z.number().default(20),
@@ -108,7 +109,7 @@ const Config = z
         readMomentsLimit: z.number().default(3),
         targets: z.array(z.string()).default([]),
       })
-      .default({ enabled: false, windows: ["09:00-23:00"], everyMinutes: 90, jitterMinutes: 25, maxPerDay: 6, quietAfterMinutes: 20, readMoments: true, readMomentsLimit: 3, targets: [] }),
+      .default({ enabled: false, windows: ["09:00-23:00"], everyMinutes: 90, pollMinutes: 10, jitterMinutes: 25, maxPerDay: 6, quietAfterMinutes: 20, readMoments: true, readMomentsLimit: 3, targets: [] }),
     moments: z
       .object({
         enabled: z.boolean().default(true),
@@ -789,7 +790,12 @@ function apply(ctx: any, _config: unknown) {
   // -- 主动关心（care）------------------------------------------------------
   // 定时器按规则判定「现在该不该主动搭话」，时机到了就触发目标对端的 agent，
   // 模型自主决定发什么（甚至决定不发——回复为空就跳过）。
-  const careTickMs = 5 * 60 * 1000; // 每 5 分钟轮询一次
+  // 轮询间隔由 care.pollMinutes 控制（默认 10 分钟），可热更新。
+  function carePollMs(): number {
+    const raw = Number(store.config.care?.pollMinutes);
+    const minutes = Number.isFinite(raw) && raw > 0 ? raw : 10;
+    return Math.max(1, Math.min(1440, Math.floor(minutes))) * 60_000;
+  }
 
   function careTargets(): string[] {
     const peers = sessionMap.list().map((s) => s.peer);
@@ -967,15 +973,25 @@ function apply(ctx: any, _config: unknown) {
     }
   }
 
-  const careTimer = setInterval(() => { void careTick(); }, careTickMs);
+  let careTimer: NodeJS.Timeout | null = null;
+
+  /** 按当前 care.pollMinutes 重新调度轮询定时器（配置热更新时也会调用）。 */
+  function scheduleCare() {
+    if (careTimer) clearInterval(careTimer);
+    careTimer = null;
+    if (!store.config.care?.enabled) return;
+    careTimer = setInterval(() => { void careTick(); }, carePollMs());
+  }
+
+  scheduleCare();
   // 启动后稍等再做第一次判定（等 agent/会话就绪）。
   setTimeout(() => { void careTick(); }, 60_000);
   if (store.config.care?.enabled) {
     log(
       "info",
       `主动关心已启用：每 ${store.config.care.everyMinutes} 分钟判定一次` +
-      `（±${store.config.care.jitterMinutes} 抖动，每日上限 ${store.config.care.maxPerDay}，` +
-      `时间窗 ${(store.config.care.windows ?? []).join(" / ") || "全天"}）`,
+      `（轮询间隔 ${Math.round(carePollMs() / 60_000)} 分钟，±${store.config.care.jitterMinutes} 抖动，` +
+      `每日上限 ${store.config.care.maxPerDay}，时间窗 ${(store.config.care.windows ?? []).join(" / ") || "全天"}）`,
     );
   } else {
     log("info", "主动关心未启用");
@@ -2093,6 +2109,8 @@ function apply(ctx: any, _config: unknown) {
           if ("memory" in patch) refreshMemory();
           // 朋友圈配置变更 → 重新调度自动循环。
           if ("moments" in patch) scheduleMoments();
+          // 主动关心配置变更 → 按新的轮询间隔/开关重新调度定时器。
+          if ("care" in patch) scheduleCare();
           return { ok: true, value: sanitizeConfig(next) };
         }
         case "workspace.info": {
@@ -2542,7 +2560,7 @@ function apply(ctx: any, _config: unknown) {
       void startBridge();
     }
     return () => {
-      clearInterval(careTimer);
+      if (careTimer) clearInterval(careTimer);
       if (momentsTimer) clearInterval(momentsTimer);
       bridge.stop();
       void rpcDispose?.();
