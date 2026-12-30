@@ -291,10 +291,6 @@ export class Api {
   repairPywin32(): Promise<{ running: boolean; message: string }> {
     return this.call("bridge.deps.repairPywin32");
   }
-  /** 升级 wechatauto 到目标版本（升级前自动物理备份，失败自动回退）。 */
-  upgradeDeps(): Promise<{ running: boolean; message: string }> {
-    return this.call("bridge.deps.upgrade");
-  }
   /** 回退 wechatauto 到升级前版本（物理备份优先）。 */
   rollbackDeps(): Promise<{ running: boolean; message: string }> {
     return this.call("bridge.deps.rollback");

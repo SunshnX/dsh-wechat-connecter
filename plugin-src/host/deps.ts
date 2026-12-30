@@ -706,10 +706,17 @@ export async function installDeps(
   }
   const { python } = resolved;
   onLog(`[deps] 使用解释器: ${python}`);
-  onLog(`[deps] 安装 wechatauto-replica==${WECHATAUTO_VERSION} …`);
+
+  // 安装目标 = GitHub 上 wechatauto-replica 的最新正式 release；查不到退回内置兜底版本。
+  const latest = await fetchLatestWechatautoVersion({ force: true });
+  const target = latest.version;
+  onLog(
+    `[deps] 安装 wechatauto-replica==${target}（` +
+    `${latest.source === "github" ? `GitHub 最新 release ${latest.tag ?? target}` : `内置兜底版本${latest.error ? `，原因：${latest.error}` : ""}`}）…`,
+  );
 
   // 云端 ASR 只用 Python 标准库（urllib）发请求，无需额外语音依赖。
-  const packages = [`wechatauto-replica==${WECHATAUTO_VERSION}`];
+  const packages = [`wechatauto-replica==${target}`];
   let progress: DepsProgress = { percent: -1, phase: "准备中", line: "", done: false };
   onProgress?.({ ...progress });
 
@@ -742,7 +749,7 @@ export async function installDeps(
       resolve({
         ok,
         python,
-        message: ok ? "依赖安装完成。" : `pip install 退出码 ${code}。`,
+        message: ok ? `依赖安装完成（wechatauto ${target}）。` : `pip install 退出码 ${code}。`,
       });
     });
   });

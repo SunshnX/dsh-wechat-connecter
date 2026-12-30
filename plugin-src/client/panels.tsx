@@ -565,7 +565,7 @@ export function WechatPanel(props: { api: Api }) {
         h("button", { className: "wc-btn wc-btn-primary", disabled: busy || status === "running" || status === "starting", onClick: () => run(() => api.start()) }, "启动桥接"),
         h("button", { className: "wc-btn", disabled: busy || status === "stopped", onClick: () => run(() => api.stop()) }, "停止桥接"),
         h("button", { className: "wc-btn", disabled: busy || depsInstalling, onClick: () => run(() => api.checkDeps().then(setDepsInfo)) }, "检查依赖"),
-        h("button", { className: "wc-btn", disabled: busy || depsInstalling, onClick: () => run(() => api.installDeps()) }, depsInstalling ? "安装中…" : "安装依赖"),
+        h("button", { className: "wc-btn", disabled: busy || depsInstalling, title: "安装依赖；已装旧版 wechatauto 时会先备份再升到 GitHub 最新 release", onClick: () => run(() => api.installDeps()) }, depsInstalling ? "安装中…" : "安装依赖"),
         depsInfo?.importError
           ? h("button", {
               className: "wc-btn wc-btn-primary",
@@ -584,14 +584,14 @@ export function WechatPanel(props: { api: Api }) {
         : null,
       installProgress,
 
-      // -- wechatauto 升级 / 回退 --
+      // -- wechatauto 版本 / 回退 --
       h("div", { className: "wc-section" },
-        h("div", { className: "wc-card-title" }, "wechatauto 升级 / 回退"),
+        h("div", { className: "wc-card-title" }, "wechatauto 版本 / 回退"),
         h("p", { className: "wc-hint" },
-          `升级目标取 GitHub 上 wechatauto-replica 的最新正式 release${upgradeInfo?.targetVersion ? `（当前 ${upgradeInfo.targetVersion}${upgradeInfo.targetSource === "fallback" ? "，查询失败时退回内置兜底版本" : ""}）` : ""}。升级前会自动物理备份，失败自动回退；升级后可一键回到升级前版本。`),
+          `「安装依赖」会自动装 GitHub 上 wechatauto-replica 的最新正式 release${upgradeInfo?.targetVersion ? `（当前 ${upgradeInfo.targetVersion}${upgradeInfo.targetSource === "fallback" ? "，查询失败时退回内置兜底版本" : ""}）` : ""}。已装旧版时会先物理备份再升级，失败自动回退；装完可一键回到升级前版本。`),
         upgradeInfo?.state
           ? h("p", { className: "wc-hint" },
-              `当前：${upgradeInfo.state.installedVersion || depsInfo?.wechatautoVersion || "—"} ｜ 目标：${upgradeInfo.targetVersion || "—"} ｜ 备份：${upgradeInfo.state.fromVersion || "无"}`)
+              `当前：${upgradeInfo.state.installedVersion || depsInfo?.wechatautoVersion || "—"} ｜ 最新：${upgradeInfo.targetVersion || "—"} ｜ 备份：${upgradeInfo.state.fromVersion || "无"}`)
           : null,
         upgradeInfo?.state?.message
           ? h("p", {
@@ -601,12 +601,6 @@ export function WechatPanel(props: { api: Api }) {
         h(
           "div",
           { className: "wc-actions" },
-          h("button", {
-            className: "wc-btn wc-btn-primary",
-            disabled: busy || depsInstalling,
-            title: `升级到 GitHub 最新 release${upgradeInfo?.targetVersion ? ` ${upgradeInfo.targetVersion}` : ""}（升级前物理备份，失败自动回退）`,
-            onClick: () => run(() => api.upgradeDeps()),
-          }, depsInstalling ? "处理中…" : `升级到最新版${upgradeInfo?.targetVersion ? `（${upgradeInfo.targetVersion}）` : ""}`),
           h("button", {
             className: "wc-btn",
             disabled: busy || depsInstalling || !upgradeInfo?.state?.backupPath,

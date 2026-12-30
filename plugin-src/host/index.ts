@@ -1993,38 +1993,62 @@ function apply(ctx: any, _config: unknown) {
           if (depsInstalling) return { ok: true, value: { running: true, message: "依赖安装进行中…" } };
           depsInstalling = true;
           depsResult = null;
+          upgradeResult = null;
           depsProgress = { percent: -1, phase: "准备中", line: "", done: false };
+          // 装新版本前停桥接，避免占用正在被替换的 .py / .pyd 文件。
+          const wasRunning = bridge.status === "running";
           // pip 原始输出不刷进全局日志区（用户只要最新一条），只更新进度快照。
-          void installDeps(
-            store.config,
-            (line) => { if (line) logger.debug(`[${name}][deps] ${line}`); },
-            (p) => { depsProgress = p; },
-          ).then(async (result) => {
-            // 安装「成功」但复查仍未装上 → 明确报错（避免只显示准备中就无声结束）。
-            if (result.ok) {
-              const verify = await checkDeps(store.config);
-              if (!verify.wechatautoInstalled) {
-                result = { ok: false, python: result.python, message: `pip 返回成功但 ${result.python} 里仍查不到 wechatauto，请查看日志确认 pip 输出。` };
-              } else {
-                depsResult = verify;
-              }
-            }
-            log("info", `[${name}] 依赖安装${result.ok ? "完成" : "失败"}：${result.message}`);
-            depsInstalling = false;
-            depsResult = result;
-            if (result.ok && result.python) {
-              // 固定安装时用的解释器：保证「检查依赖」和桥接启动都用它，
-              // 避免因候选顺序不稳定导致装完却查不到（另一台电脑的实测问题）。
-              store.patch({ pythonPath: result.python });
-            }
-            // 安装结束后自动复查，UI 直接显示最新状态（不必再手动点检查）。
+          const logFn = (line: string) => { if (line) logger.debug(`[${name}][deps] ${line}`); };
+          const progressFn = (p: DepsProgress) => { depsProgress = p; };
+          void (async () => {
             try {
-              if (!depsResult || !("wechatautoInstalled" in depsResult)) {
-                depsResult = await checkDeps(store.config);
+              const before = await checkDeps(store.config);
+              let result: { ok: boolean; python: string; message: string };
+              if (before.wechatautoInstalled) {
+                // 已安装 → 「安装依赖」等价于升级到 GitHub 最新 release：
+                // 先物理备份，装完校验版本+可导入性，失败自动回退。
+                if (wasRunning) stopBridge();
+                const r = await upgradeWechatauto(store.config, dataDir, logFn, progressFn);
+                upgradeResult = r;
+                result = { ok: r.ok, python: before.python, message: r.message };
+              } else {
+                result = await installDeps(store.config, logFn, progressFn);
               }
-            } catch { /* ignore */ }
-          });
-          return { ok: true, value: { running: true, message: "依赖安装已开始。" } };
+              // 安装「成功」但复查仍未装上 → 明确报错（避免只显示准备中就无声结束）。
+              if (result.ok) {
+                const verify = await checkDeps(store.config);
+                if (!verify.wechatautoInstalled) {
+                  result = { ok: false, python: result.python, message: `pip 返回成功但 ${result.python} 里仍查不到 wechatauto，请查看日志确认 pip 输出。` };
+                }
+              }
+              log("info", `[${name}] 依赖安装${result.ok ? "完成" : "失败"}：${result.message}`);
+              depsInstalling = false;
+              depsResult = result;
+              if (result.ok && result.python) {
+                // 固定安装时用的解释器：保证「检查依赖」和桥接启动都用它，
+                // 避免因候选顺序不稳定导致装完却查不到（另一台电脑的实测问题）。
+                store.patch({ pythonPath: result.python });
+              }
+              // 安装结束后自动复查，UI 直接显示最新状态（不必再手动点检查）。
+              try {
+                if (!depsResult || !("wechatautoInstalled" in depsResult)) {
+                  depsResult = await checkDeps(store.config);
+                }
+              } catch { /* ignore */ }
+              // 原本在跑 → 重新拉起桥接，让新版本生效。
+              if (wasRunning && result.ok) {
+                try { await startBridge(); } catch { /* ignore */ }
+              }
+            } catch (error) {
+              depsInstalling = false;
+              depsResult = { ok: false, message: `依赖安装异常：${String(error)}` };
+              log("error", `[${name}] 依赖安装异常：${String(error)}`);
+              if (wasRunning) {
+                try { await startBridge(); } catch { /* ignore */ }
+              }
+            }
+          })();
+          return { ok: true, value: { running: true, message: "依赖安装已开始（已装旧版时会先备份再升到最新 release）。" } };
         }
         case "bridge.deps.upgradeState": {
           // payload.force = true 时绕过缓存，实时去 GitHub 查最新 release。
@@ -2038,30 +2062,6 @@ function apply(ctx: any, _config: unknown) {
               targetError: latest.error,
             },
           };
-        }
-        case "bridge.deps.upgrade": {
-          if (depsInstalling) return fail("busy", "依赖操作进行中，请稍候。");
-          depsInstalling = true;
-          upgradeResult = null;
-          depsProgress = { percent: -1, phase: "准备升级", line: "", done: false };
-          // 升级前停桥接，避免占用正在被替换的 .py / .pyd 文件。
-          const wasRunning = bridge.status === "running";
-          if (wasRunning) stopBridge();
-          void upgradeWechatauto(
-            store.config, dataDir,
-            (line) => { if (line) logger.debug(`[${name}][upgrade] ${line}`); },
-            (p) => { depsProgress = p; },
-          ).then(async (result) => {
-            upgradeResult = result;
-            depsResult = { ok: result.ok, message: result.message };
-            depsInstalling = false;
-            log("info", `[${name}] wechatauto 升级：${result.message}`);
-            // 升级成功且原本在跑 → 重启桥接（新版本生效）；回退后同样拉起。
-            if (wasRunning && result.ok) {
-              try { await startBridge(); } catch { /* ignore */ }
-            }
-          });
-          return { ok: true, value: { running: true, message: "升级已开始，完成后自动校验；失败会自动回退。" } };
         }
         case "bridge.deps.rollback": {
           if (depsInstalling) return fail("busy", "依赖操作进行中，请稍候。");

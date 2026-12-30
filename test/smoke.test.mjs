@@ -32,3 +32,12 @@ test("侧边栏快速入口已注册（main 面板 + sidebar.panellist）", () =
   assert.ok(src.includes("sidebar.panellist"), "应注册 sidebar.panellist 入口");
   assert.ok(src.includes("wc-mainPanel"), "应渲染 main 面板容器");
 });
+
+test("安装依赖自动装最新 wechatauto，不再有单独的升级入口", () => {
+  const host = readFileSync(new URL("../lib/index.js", import.meta.url), "utf8");
+  const client = readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
+  assert.ok(!host.includes('"bridge.deps.upgrade"'), "不应再暴露 bridge.deps.upgrade RPC");
+  assert.ok(!client.includes("upgradeDeps"), "前端不应再调用 upgradeDeps");
+  assert.ok(host.includes("releases/latest"), "应通过 GitHub 最新 release 解析 wechatauto 版本");
+  assert.ok(host.includes("upgradeWechatauto"), "已装旧版时应走备份+升级流程");
+});
