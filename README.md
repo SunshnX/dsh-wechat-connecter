@@ -27,7 +27,6 @@
 ### 语音与记忆
 - **语音转文字**：对方发的语音自动识别成文字（云端 ASR：DeepSeek `/v1/tools/asr` 或 OpenAI 兼容接口），发给模型时带 `[语音消息]` 标识。API Key 优先复用 DSH 已配置的凭据，也可在设置页手填；不下载本地模型。
 - **文件式长期记忆**（移植自 dsh-soul-md）：`core.md` + `topics/*.md` 分层存储，动态注入系统提示词，agent 可用 `memory_read` / `memory_append` / `memory_rewrite` 工具自主读写。
-- **兼容外部记忆模块**：检测到别的记忆插件（如 [dsh-memory-evolve](https://github.com/csyangwen/dsh-memory-evolve) 注册的 `memory` / `memory_*` 工具）时，内置记忆自动让位——不注入提示词、不注册工具，由外部记忆接管；外部插件卸载/禁用后自动恢复。记忆页可把内置记忆按小节导出到 `~/.dsh/memories`（可选项目关键记忆 KEY / 全局事实 / 用户档案，写入前预览、按内容去重、拿目录锁，源文件保留）。
 - **清空指定对话记忆**：会话绑定列表里一键清空某个对端的记忆（解绑 + 释放 agent，下次消息用全新会话），正在生成回复时禁止清空。
 
 ### 朋友圈

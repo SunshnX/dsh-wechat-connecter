@@ -1615,14 +1615,6 @@ function apply(ctx: any, _config: unknown) {
     if (["stable", "release", "正式版", "正式", "稳定版"].includes(s)) return "stable";
     return "prerelease";
   }
-
-  /** 记忆导出目标轨道：默认项目关键记忆 KEY；只认 key / memory / user。 */
-  function normalizeMemoryExportTarget(value: unknown): "key" | "memory" | "user" {
-    const s = String(value ?? "").trim().toLowerCase();
-    if (s === "memory" || s === "global") return "memory";
-    if (s === "user") return "user";
-    return "key";
-  }
   const channelLabel = (channel: UpdateChannel) => (channel === "stable" ? "正式版" : "开发版");
 
   /**
@@ -1971,24 +1963,10 @@ function apply(ctx: any, _config: unknown) {
         case "bridge.memory.graph": {
           try {
             const graph = memoryHandle?.graph() ?? { nodes: [], edges: [], dir: "", empty: true };
-            const external = memoryHandle?.externalStatus?.() ?? null;
-            return { ok: true, value: { ...graph, external } };
+            return { ok: true, value: graph };
           } catch (error) {
-            return { ok: true, value: { nodes: [], edges: [], dir: "", empty: true, external: null, error: String(error) } };
+            return { ok: true, value: { nodes: [], edges: [], dir: "", empty: true, error: String(error) } };
           }
-        }
-        case "memory.exportPreview": {
-          if (!memoryHandle) return fail("memory-disabled", "记忆功能未初始化，无法导出。");
-          const target = normalizeMemoryExportTarget(payload?.target);
-          const preview = memoryHandle.exportPreview(target, resolveWorkspace());
-          return { ok: true, value: preview };
-        }
-        case "memory.export": {
-          if (!memoryHandle) return fail("memory-disabled", "记忆功能未初始化，无法导出。");
-          const target = normalizeMemoryExportTarget(payload?.target);
-          const result = memoryHandle.exportToExternal(target, resolveWorkspace());
-          log("info", `[${name}] 记忆导出（${target}）：${result.message}`);
-          return { ok: true, value: result };
         }
         case "bridge.deps.check": {
           const result = await checkDeps(store.config);
