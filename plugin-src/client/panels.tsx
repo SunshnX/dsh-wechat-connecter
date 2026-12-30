@@ -1,7 +1,7 @@
 // Browser half — combined management page (bridge + persona + model).
 
 import * as React from "react";
-import { Api, type Config, type LogLine, type ModelListResult, type SessionBinding, type WorkspaceInfo, type GraphNode, type GraphEdge, type LoreList, type MomentPreview, type UpdateChannel } from "./api";
+import { Api, type Config, type LogLine, type ModelListResult, type SessionBinding, type WorkspaceInfo, type GraphNode, type GraphEdge, type LoreList, type MomentPreview, type UpdateChannel, type MemoryExportTarget } from "./api";
 import { MemoryGraph3D } from "./graph3d";
 
 const h = React.createElement;
@@ -149,6 +149,14 @@ const CSS = `
 .wc-progress-track{height:6px;border-radius:999px;background:var(--dsw-alias-bg-layer-3,rgba(255,255,255,.08));overflow:hidden}
 .wc-progress-fill{height:100%;border-radius:999px;background:var(--dsw-alias-state-business-primary,#3964fe);transition:width .25s}
 .wc-progress-line{font-size:11px;font-family:ui-monospace,Consolas,monospace;color:var(--dsw-alias-label-tertiary,#8a8a8a);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wc-banner{padding:10px 12px;border-radius:8px;font-size:12px;line-height:1.7;border:1px solid rgba(240,180,60,.35);background:rgba(240,180,60,.08);color:var(--dsw-alias-label-primary,#e6e6e6);display:flex;flex-direction:column;gap:2px}
+.wc-seg-item:disabled{opacity:.5;cursor:not-allowed}
+.wc-export{display:flex;flex-direction:column;gap:8px;margin-top:8px;padding:10px 12px;border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.12));border-radius:8px;background:rgba(255,255,255,.02)}
+.wc-export-list{max-height:260px;overflow:auto;display:flex;flex-direction:column;gap:6px;padding-right:4px}
+.wc-export-item{border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.1));border-radius:6px;padding:6px 8px;background:rgba(255,255,255,.03)}
+.wc-export-item-skip{opacity:.5}
+.wc-export-meta{font-size:11px;color:var(--dsw-alias-label-tertiary,#8a8a8a);margin-bottom:4px}
+.wc-export-text{margin:0;font-size:11px;line-height:1.5;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,Consolas,monospace;color:var(--dsw-alias-label-secondary,#c9c9c9);max-height:96px;overflow:auto}
 `;
 
 function injectCss() {
@@ -260,6 +268,13 @@ export function WechatPanel(props: { api: Api }) {
   const [workspaceNotice, setWorkspaceNotice] = React.useState<{ kind: "error" | "success"; text: string } | null>(null);
   const [graphData, setGraphData] = React.useState<{ nodes: GraphNode[]; edges: GraphEdge[]; empty: boolean } | null>(null);
   const [graphLoading, setGraphLoading] = React.useState(false);
+  // 外部记忆模块状态（dsh-memory-evolve 等）：active 时内置记忆让位。
+  const [externalInfo, setExternalInfo] = React.useState<{ active: boolean; tools: string[]; dir: string; memoryDir?: string } | null>(null);
+  // 导出到外部记忆：预览弹窗状态。
+  const [exportTarget, setExportTarget] = React.useState<MemoryExportTarget>("key");
+  const [exportPreview, setExportPreview] = React.useState<any>(null);
+  const [exporting, setExporting] = React.useState(false);
+  const [exportNotice, setExportNotice] = React.useState<{ kind: "error" | "success"; text: string } | null>(null);
   // 语音凭据可用性：没有可用 Key 时开关禁用（手动填写后刷新）。
   const [voiceCred, setVoiceCred] = React.useState<{ available: boolean; source: string }>({ available: false, source: "none" });
   const [voiceNotice, setVoiceNotice] = React.useState<string | null>(null);
@@ -348,13 +363,39 @@ export function WechatPanel(props: { api: Api }) {
   const refreshGraph = React.useCallback(() => {
     setGraphLoading(true);
     void api.memoryGraph()
-      .then((g) => setGraphData({ nodes: g.nodes ?? [], edges: g.edges ?? [], empty: Boolean(g.empty) }))
-      .catch(() => setGraphData({ nodes: [], edges: [], empty: true }))
+      .then((g) => {
+        setGraphData({ nodes: g.nodes ?? [], edges: g.edges ?? [], empty: Boolean(g.empty) });
+        setExternalInfo(g.external ?? null);
+      })
+      .catch(() => {
+        setGraphData({ nodes: [], edges: [], empty: true });
+        setExternalInfo(null);
+      })
       .finally(() => setGraphLoading(false));
   }, [api]);
   React.useEffect(() => {
     if (activeTab === "memory") refreshGraph();
   }, [activeTab, refreshGraph]);
+
+  // 导出到外部记忆：按目标轨道拉预览 / 确认写入。
+  const loadExportPreview = React.useCallback((target: MemoryExportTarget) => {
+    setExportTarget(target);
+    setExportNotice(null);
+    void api.memoryExportPreview(target)
+      .then((p) => setExportPreview(p))
+      .catch((e) => setExportNotice({ kind: "error", text: String(e?.message ?? e) }));
+  }, [api]);
+  const confirmExport = React.useCallback(() => {
+    setExporting(true);
+    setExportNotice(null);
+    void api.memoryExport(exportTarget)
+      .then((r) => {
+        setExportNotice({ kind: r.ok ? "success" : "error", text: r.message });
+        return api.memoryExportPreview(exportTarget).then(setExportPreview).catch(() => undefined);
+      })
+      .catch((e) => setExportNotice({ kind: "error", text: String(e?.message ?? e) }))
+      .finally(() => setExporting(false));
+  }, [api, exportTarget]);
 
   // 语音凭据状态：切到回复页时刷新（config 已脱敏，直接看 voiceApiKeySet 即可）。
   const refreshVoiceCred = React.useCallback(() => {
@@ -533,6 +574,11 @@ export function WechatPanel(props: { api: Api }) {
           `${depsProgress.percent >= 0 ? depsProgress.percent + "%" : "…"} ${depsProgress.phase}${depsProgress.line ? " · " + depsProgress.line : ""}`),
       )
     : null;
+
+  // 外部记忆模块（如 dsh-memory-evolve）在场时，内置记忆让位：设置置灰、显示横幅。
+  const externalActive = Boolean(externalInfo?.active);
+  const externalTools = externalInfo?.tools ?? [];
+  const externalDir = externalInfo?.dir || "~/.dsh/memories";
 
   return h(
     "div",
@@ -1215,8 +1261,14 @@ export function WechatPanel(props: { api: Api }) {
       "div",
       { className: "wc-card" },
       h("div", { className: "wc-card-title" }, "记忆设置"),
-      h(SettingRow, { title: "启用文件式长期记忆", desc: "Agent 用 memory_read / memory_append / memory_rewrite 读写记忆，自动注入提示词", checked: config.memory?.enabled ?? true, onChange: (v) => patch({ memory: { ...(config.memory ?? { inject: true, layered: true, scopeMode: "conversation", injectMaxChars: 8000, maxBytes: 1048576, order: 0.5 }), enabled: v } } as any) }),
-      h("div", { className: "wc-field" },
+      externalActive
+        ? h("div", { className: "wc-banner" },
+            h("div", {}, `已检测到外部记忆模块${externalTools.length ? `（${externalTools.join(" / ")}）` : ""}：内置记忆已暂停——不注入提示词、不注册记忆工具，由外部记忆接管。`),
+            h("div", {}, `卸载或禁用外部记忆插件后自动恢复。外部记忆目录：${externalDir}`),
+          )
+        : null,
+      h(SettingRow, { title: "启用文件式长期记忆", desc: "Agent 用 memory_read / memory_append / memory_rewrite 读写记忆，自动注入提示词", checked: config.memory?.enabled ?? true, disabled: externalActive, onChange: (v) => patch({ memory: { ...(config.memory ?? { inject: true, layered: true, scopeMode: "conversation", injectMaxChars: 8000, maxBytes: 1048576, order: 0.5 }), enabled: v } } as any) }),
+      h("div", { className: "wc-field" + (externalActive ? " wc-setting-disabled" : "") },
         h("span", { className: "wc-label" }, "记忆作用域（二选一）"),
         h("div", { className: "wc-seg" },
           [["conversation", "对话记忆", "按微信对端隔离，只在该对话可见、可写"],
@@ -1224,6 +1276,7 @@ export function WechatPanel(props: { api: Api }) {
             h("button", {
               key,
               type: "button",
+              disabled: externalActive,
               className: `wc-seg-item${(config.memory?.scopeMode ?? "conversation") === key ? " wc-seg-active" : ""}`,
               title: desc,
               onClick: () => patch({ memory: { ...config.memory, scopeMode: key as "conversation" | "global" } } as any),
@@ -1234,11 +1287,11 @@ export function WechatPanel(props: { api: Api }) {
           ? "全局记忆：所有对话共用同一份记忆，跨对端积累。"
           : "对话记忆：每个微信对端各自一份记忆，互不干扰。"),
       ),
-      h(SettingRow, { title: "自动注入提示词", desc: "每次装配提示词时注入已启用记忆（对话记忆优先，再拼全局记忆）；关闭则只保留工具，不自动注入", checked: config.memory?.inject ?? true, onChange: (v) => patch({ memory: { ...config.memory, inject: v } } as any) }),
-      h(SettingRow, { title: "分层存储", desc: "core.md 存核心 + topics/*.md 存主题，附带主题索引", checked: config.memory?.layered ?? true, onChange: (v) => patch({ memory: { ...config.memory, layered: v } } as any) }),
+      h(SettingRow, { title: "自动注入提示词", desc: "每次装配提示词时注入已启用记忆（对话记忆优先，再拼全局记忆）；关闭则只保留工具，不自动注入", checked: config.memory?.inject ?? true, disabled: externalActive, onChange: (v) => patch({ memory: { ...config.memory, inject: v } } as any) }),
+      h(SettingRow, { title: "分层存储", desc: "core.md 存核心 + topics/*.md 存主题，附带主题索引", checked: config.memory?.layered ?? true, disabled: externalActive, onChange: (v) => patch({ memory: { ...config.memory, layered: v } } as any) }),
       h(
         "div",
-        { className: "wc-row" },
+        { className: "wc-row" + (externalActive ? " wc-setting-disabled" : "") },
         h(
           "div",
           { className: "wc-field" },
@@ -1248,6 +1301,7 @@ export function WechatPanel(props: { api: Api }) {
             type: "number",
             min: 0,
             step: 500,
+            disabled: externalActive,
             value: config.memory?.injectMaxChars ?? 8000,
             onChange: (e: any) => patch({ memory: { ...config.memory, injectMaxChars: Math.max(0, Number(e.target.value) || 0) } } as any),
           }),
@@ -1261,13 +1315,77 @@ export function WechatPanel(props: { api: Api }) {
             type: "number",
             min: 0,
             step: 1024,
+            disabled: externalActive,
             value: config.memory?.maxBytes ?? 1048576,
             onChange: (e: any) => patch({ memory: { ...config.memory, maxBytes: Math.max(0, Number(e.target.value) || 0) } } as any),
           }),
         ),
       ),
-      h("p", { className: "wc-hint" }, "记忆按所选作用域存储：对话记忆按微信对端隔离，全局记忆所有对话共用。下方列表可管理已绑定的会话。"),
+      h("p", { className: "wc-hint" }, externalActive
+        ? "以上内置记忆设置已暂停（置灰）；外部记忆插件卸载或禁用后自动恢复生效。"
+        : "记忆按所选作用域存储：对话记忆按微信对端隔离，全局记忆所有对话共用。下方列表可管理已绑定的会话。"),
       ),
+
+    // -- 导出到外部记忆（memory tab）--
+    activeTab === "memory" && h(
+      "div",
+      { className: "wc-card" },
+      h("div", { className: "wc-card-title" }, "导出到外部记忆（memory-evolve）"),
+      h("p", { className: "wc-hint" }, externalActive
+        ? `把内置记忆按小节导出到外部记忆目录（${externalDir}）：写入前预览、按内容去重、拿目录锁；内置源文件保留不动。`
+        : "未检测到外部记忆模块（如 dsh-memory-evolve 的 memory 工具）。检测到后才能导出。"),
+      h("div", { className: "wc-actions" },
+        h("button", {
+          className: "wc-btn",
+          disabled: busy || !externalActive || exportPreview !== null,
+          title: externalActive ? "预览并导出内置记忆到 memory-evolve 的轨道文件" : "需要先检测到外部记忆模块",
+          onClick: () => loadExportPreview(exportTarget),
+        }, "导出到外部记忆…"),
+        exportNotice ? h("span", { className: exportNotice.kind === "error" ? "wc-error" : "wc-success" }, exportNotice.text) : null,
+      ),
+      exportPreview
+        ? h("div", { className: "wc-export" },
+            h("div", { className: "wc-row" },
+              h("span", { className: "wc-label" }, "目标轨道"),
+              h("div", { className: "wc-seg" },
+                [["key", "项目关键记忆（KEY）"], ["memory", "全局事实（MEMORY.md）"], ["user", "用户档案（USER.md）"]].map(([k, label]) =>
+                  h("button", {
+                    key: k,
+                    type: "button",
+                    disabled: exporting,
+                    className: `wc-seg-item${exportTarget === k ? " wc-seg-active" : ""}`,
+                    onClick: () => loadExportPreview(k as MemoryExportTarget),
+                  }, label),
+                ),
+              ),
+            ),
+            h("p", { className: "wc-hint" }, `目标文件：${exportPreview.targetFile}`),
+            h("p", { className: "wc-hint" },
+              `共 ${exportPreview.entries.length} 条（来自 ${exportPreview.scopeCount} 个对端）：将新增 ${exportPreview.newCount} 条，跳过已存在 ${exportPreview.skipped} 条`),
+            exportPreview.entries.length === 0
+              ? h("p", { className: "wc-hint" }, "内置记忆为空，没有可导出的内容。")
+              : h("div", { className: "wc-export-list" },
+                  exportPreview.entries.slice(0, 200).map((e: any, i: number) =>
+                    h("div", { className: "wc-export-item" + (e.exists ? " wc-export-item-skip" : ""), key: i },
+                      h("div", { className: "wc-export-meta" }, `${e.exists ? "已存在，跳过" : "将写入"} · ${e.source} · ${e.date}${e.title ? ` · ${e.title}` : ""}`),
+                      h("pre", { className: "wc-export-text" }, e.text),
+                    ),
+                  ),
+                ),
+            exportPreview.entries.length > 200
+              ? h("p", { className: "wc-hint" }, `仅预览前 200 条（共 ${exportPreview.entries.length} 条），确认时会全部处理。`)
+              : null,
+            h("div", { className: "wc-actions" },
+              h("button", {
+                className: "wc-btn wc-btn-primary",
+                disabled: exporting || exportPreview.newCount === 0,
+                onClick: confirmExport,
+              }, exporting ? "写入中…" : `确认写入（新增 ${exportPreview.newCount} 条）`),
+              h("button", { className: "wc-btn", disabled: exporting, onClick: () => { setExportPreview(null); setExportNotice(null); } }, "关闭预览"),
+            ),
+          )
+        : null,
+    ),
 
     // -- 记忆图谱（memory tab）--
     activeTab === "memory" && h(
@@ -1301,7 +1419,10 @@ export function WechatPanel(props: { api: Api }) {
                 h("span", { className: "wc-session-id" }, s.binding.sessionId),
                 h("button", {
                   className: "wc-btn wc-btn-danger",
-                  title: "清空后，下次该对端发消息会用全新会话，之前的聊天记忆不再保留",
+                  disabled: externalActive,
+                  title: externalActive
+                    ? "内置记忆已暂停（外部记忆接管中）；这里只会清空内置目录，不影响外部记忆"
+                    : "清空后，下次该对端发消息会用全新会话，之前的聊天记忆不再保留",
                   onClick: () => {
                     if (window.confirm(`清空与「${s.peer}」的对话记忆？\n\n该对端下次发消息会开启全新会话，之前的上下文将不再保留。`)) {
                       api.clearMemory(s.peer)
@@ -1315,7 +1436,9 @@ export function WechatPanel(props: { api: Api }) {
             ),
           ),
       sessions.length > 0
-        ? h("p", { className: "wc-hint" }, "「清空记忆」会让该对端下次发消息时开启全新会话，此前上下文不再保留（正在回复时无法清空）。")
+        ? h("p", { className: "wc-hint" }, externalActive
+            ? "「清空记忆」已暂停（内置记忆让位中，外部记忆接管）；卸载或禁用外部记忆插件后恢复。"
+            : "「清空记忆」会让该对端下次发消息时开启全新会话，此前上下文不再保留（正在回复时无法清空）。")
         : null,
     ),
 

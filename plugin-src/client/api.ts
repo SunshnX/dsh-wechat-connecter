@@ -183,6 +183,9 @@ export interface LogsResult {
   lastSeq: number;
 }
 
+/** 记忆导出目标轨道：项目关键记忆 / 全局事实 / 用户档案。 */
+export type MemoryExportTarget = "key" | "memory" | "user";
+
 export interface GraphNode {
   id: string;
   label: string;
@@ -279,8 +282,34 @@ export class Api {
   checkDeps(): Promise<any> {
     return this.call("bridge.deps.check");
   }
-  memoryGraph(): Promise<{ nodes: GraphNode[]; edges: GraphEdge[]; dir: string; empty: boolean; stats?: { scopes: number; files: number; links: number; tags: number } }> {
+  memoryGraph(): Promise<{
+    nodes: GraphNode[];
+    edges: GraphEdge[];
+    dir: string;
+    empty: boolean;
+    stats?: { scopes: number; files: number; links: number; tags: number };
+    /** 外部记忆模块状态：active=true 时内置记忆已暂停（让位），由外部记忆接管。 */
+    external?: { active: boolean; tools: string[]; dir: string; memoryDir?: string } | null;
+  }> {
     return this.call("bridge.memory.graph");
+  }
+  /** 导出预览：把内置记忆按小节转成 memory-evolve 条目（标出已存在的）。 */
+  memoryExportPreview(target: MemoryExportTarget): Promise<{
+    target: MemoryExportTarget;
+    targetLabel: string;
+    targetFile: string;
+    entries: Array<{ source: string; date: string; title: string; text: string; exists: boolean }>;
+    newCount: number;
+    skipped: number;
+    scopeCount: number;
+  }> {
+    return this.call("memory.exportPreview", { target });
+  }
+  /** 导出内置记忆到 memory-evolve 的轨道文件（拿锁、去重、追加、校验）。 */
+  memoryExport(target: MemoryExportTarget): Promise<{
+    ok: boolean; added: number; skipped: number; total: number; targetFile: string; message: string;
+  }> {
+    return this.call("memory.export", { target });
   }
   voiceCredential(): Promise<{ available: boolean; source: string }> {
     return this.call("voice.credential");
