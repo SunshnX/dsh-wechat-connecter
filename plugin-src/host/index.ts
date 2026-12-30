@@ -27,7 +27,7 @@ import { deleteMarkdown, listMarkdown, markdownSize, parseWorldbook, readMarkdow
 import { countMemes, loadMemeBook } from "./memes";
 import { humanizeReply, shouldReply } from "./reply";
 import { BridgeProcess, type InboundMessage, type LogLine } from "./bridge";
-import { checkDeps, installDeps, resolvePython, diagnosePywin32, repairPywin32, upgradeWechatauto, rollbackWechatauto, readUpgradeState, WECHATAUTO_VERSION, type DepsProgress } from "./deps";
+import { checkDeps, installDeps, resolvePython, diagnosePywin32, repairPywin32, upgradeWechatauto, rollbackWechatauto, readUpgradeState, fetchLatestWechatautoVersion, cachedLatestWechatautoVersion, type DepsProgress } from "./deps";
 import { resolveDshCli, findReleaseAsset, findLatestRelease, compareVersions, type UpdateChannel, downloadTgz, installTgz, currentProfile, profileDir, repairDanglingTgzDeps } from "./updater";
 import { installMemory } from "./memory";
 import { maskSecret } from "./secrets";
@@ -1883,6 +1883,10 @@ function apply(ctx: any, _config: unknown) {
     try {
       switch (method) {
         case "bridge.status": {
+          // 目标版本用最近一次解析到的最新 release（没有缓存时是内置兜底版本）；
+          // 同时后台静默刷新一次，下一次轮询就能显示 GitHub 上的真实最新版。
+          const cached = cachedLatestWechatautoVersion();
+          if (cached.source !== "github") void fetchLatestWechatautoVersion().catch(() => {});
           return {
             ok: true,
             value: {
@@ -1892,7 +1896,11 @@ function apply(ctx: any, _config: unknown) {
               depsInstalling,
               depsResult,
               depsProgress,
-              upgradeState: readUpgradeState(dataDir),
+              upgradeState: {
+                state: readUpgradeState(dataDir),
+                targetVersion: cached.version,
+                targetSource: cached.source,
+              },
               upgradeResult,
               updating,
               updateProgress,
@@ -2019,7 +2027,17 @@ function apply(ctx: any, _config: unknown) {
           return { ok: true, value: { running: true, message: "依赖安装已开始。" } };
         }
         case "bridge.deps.upgradeState": {
-          return { ok: true, value: { state: readUpgradeState(dataDir), targetVersion: WECHATAUTO_VERSION } };
+          // payload.force = true 时绕过缓存，实时去 GitHub 查最新 release。
+          const latest = await fetchLatestWechatautoVersion({ force: Boolean(payload?.force) });
+          return {
+            ok: true,
+            value: {
+              state: readUpgradeState(dataDir),
+              targetVersion: latest.version,
+              targetSource: latest.source,
+              targetError: latest.error,
+            },
+          };
         }
         case "bridge.deps.upgrade": {
           if (depsInstalling) return fail("busy", "依赖操作进行中，请稍候。");

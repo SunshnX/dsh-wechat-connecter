@@ -6,11 +6,19 @@ import { join, dirname, basename } from "node:path";
 import { homedir } from "node:os";
 import type { WechatConnecterConfig } from "./config";
 
-/** 升级目标版本：1.3.0.10 起支持 kvcomm 离线派生图片密钥（无需扫微信内存）。 */
+/** 升级目标的兜底版本：GitHub 查不到最新 release 时用这个。 */
 export const WECHATAUTO_VERSION = "1.3.0.10";
+
+/** 升级目标来源仓库：取它的最新正式 release 作为升级目标。 */
+export const WECHATAUTO_RELEASES_REPO = "fanyuantaier/wechatauto-replica";
 
 /** 升级前的稳定基线：回退时若拿不到备份，至少能回到这个已知可用版本。 */
 export const WECHATAUTO_BASELINE_VERSION = "1.3.0.2";
+
+/** 最新 release 查询缓存 TTL（毫秒）：避免管理页轮询把 GitHub 匿名 API 配额打满。 */
+const LATEST_RELEASE_TTL_MS = 10 * 60 * 1000;
+/** 查询失败时的短缓存：别让每次轮询都去打一个已经超时的请求。 */
+const LATEST_RELEASE_FAIL_TTL_MS = 60 * 1000;
 
 /** 升级/回退状态文件名（放插件数据目录）。 */
 const UPGRADE_STATE_FILE = "wechatauto-upgrade.json";
@@ -268,6 +276,83 @@ export interface DepsProgress {
 // 这样即便新版本在用户机器上不兼容，也能一键回退，而不是把环境搞坏。
 // ---------------------------------------------------------------------------
 
+export interface WechatautoLatestVersion {
+  version: string;
+  /** github = 真的从 GitHub 最新 release 取到；fallback = 网络/格式异常，退回内置兜底版本。 */
+  source: "github" | "fallback";
+  tag?: string;
+  error?: string;
+}
+
+let latestCache: { value: WechatautoLatestVersion; fetchedAt: number } | null = null;
+
+/** 把 GitHub release tag 规整成版本号：去掉前缀 v，只接受「数字.数字...」形态。 */
+export function normalizeWechatautoTag(tag: string): string | null {
+  const v = String(tag ?? "").trim().replace(/^v/i, "");
+  return /^\d+(\.\d+)+$/.test(v) ? v : null;
+}
+
+/** 比较版本号：按数字段逐段比较（wechatauto 用 4 段，如 1.3.0.16）。 */
+export function compareWechatautoVersions(a: string, b: string): number {
+  const pa = String(a ?? "").split(/[^\d]+/).filter(Boolean).map(Number);
+  const pb = String(b ?? "").split(/[^\d]+/).filter(Boolean).map(Number);
+  const n = Math.max(pa.length, pb.length);
+  for (let i = 0; i < n; i++) {
+    const x = pa[i] ?? 0;
+    const y = pb[i] ?? 0;
+    if (x !== y) return x > y ? 1 : -1;
+  }
+  return 0;
+}
+
+/** 同步读最近一次解析到的最新版本（未查过就用内置兜底版本）。 */
+export function cachedLatestWechatautoVersion(): WechatautoLatestVersion {
+  return latestCache?.value ?? { version: WECHATAUTO_VERSION, source: "fallback" };
+}
+
+/**
+ * 查询 wechatauto-replica 在 GitHub 上的最新正式 release（不含 prerelease / draft）。
+ * 网络失败或返回格式不对时退回内置兜底版本，保证升级流程仍能继续。
+ */
+export async function fetchLatestWechatautoVersion(
+  options: { force?: boolean; timeoutMs?: number } = {},
+): Promise<WechatautoLatestVersion> {
+  if (latestCache && !options.force) {
+    const ttl = latestCache.value.source === "github" ? LATEST_RELEASE_TTL_MS : LATEST_RELEASE_FAIL_TTL_MS;
+    if (Date.now() - latestCache.fetchedAt < ttl) return latestCache.value;
+  }
+  const fallback = (error: string): WechatautoLatestVersion => ({ version: WECHATAUTO_VERSION, source: "fallback", error });
+  let value: WechatautoLatestVersion;
+  try {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), options.timeoutMs ?? 10_000);
+    let res: Response;
+    try {
+      res = await fetch(`https://api.github.com/repos/${WECHATAUTO_RELEASES_REPO}/releases/latest`, {
+        signal: ac.signal,
+        headers: { Accept: "application/vnd.github+json", "User-Agent": "dsh-wechat-connecter" },
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!res.ok) {
+      value = fallback(`GitHub API ${res.status}`);
+    } else {
+      const data = (await res.json()) as { tag_name?: string; prerelease?: boolean; draft?: boolean };
+      const version = normalizeWechatautoTag(String(data.tag_name ?? ""));
+      if (!version || data.prerelease || data.draft) {
+        value = fallback("GitHub 返回的 release 标签无法识别");
+      } else {
+        value = { version, source: "github", tag: String(data.tag_name) };
+      }
+    }
+  } catch (error) {
+    value = fallback(String(error));
+  }
+  latestCache = { value, fetchedAt: Date.now() };
+  return value;
+}
+
 export type UpgradeStatus =
   | "never"        // 从未升级过（当前就是基线/任意版本，无备份）
   | "upgraded"     // 已升级到目标版本，且有备份
@@ -385,8 +470,8 @@ export interface UpgradeResult {
 }
 
 /**
- * 升级 wechatauto 到目标版本。
- * 流程：校验当前状态 → 物理备份 → pip 升级 → 校验版本+可导入 → 落状态。
+ * 升级 wechatauto 到 GitHub 上的最新正式 release。
+ * 流程：查最新 release → 校验当前状态 → 物理备份 → pip 升级 → 校验版本+可导入 → 落状态。
  * 任一步失败自动从备份还原，保证回到升级前可用状态。
  */
 export async function upgradeWechatauto(
@@ -399,43 +484,59 @@ export async function upgradeWechatauto(
   if (!resolved) return { ok: false, message: "未找到可用的 Python 解释器。", fromVersion: "", toVersion: WECHATAUTO_VERSION, autoRolledBack: false };
   const { python } = resolved;
 
+  // 目标版本：GitHub 上 wechatauto-replica 的最新正式 release；查不到时退回内置兜底版本。
+  const latest = await fetchLatestWechatautoVersion({ force: true });
+  const target = latest.version;
+  onLog(
+    `[deps] 升级目标：${target}（` +
+    `${latest.source === "github" ? `GitHub 最新 release ${latest.tag ?? target}` : `内置兜底版本${latest.error ? `，原因：${latest.error}` : ""}`}）`,
+  );
+
   const before = await checkDeps(config);
   if (!before.wechatautoInstalled) {
-    return { ok: false, message: "wechatauto 未安装，请先在桥接页点「安装依赖」。", fromVersion: "", toVersion: WECHATAUTO_VERSION, autoRolledBack: false };
+    return { ok: false, message: "wechatauto 未安装，请先在桥接页点「安装依赖」。", fromVersion: "", toVersion: target, autoRolledBack: false };
   }
   const fromVersion = before.wechatautoVersion;
-  if (fromVersion === WECHATAUTO_VERSION && before.ok) {
+  if (fromVersion === target && before.ok) {
     writeUpgradeState(dataDir, {
-      status: "upgraded", fromVersion, toVersion: WECHATAUTO_VERSION,
+      status: "upgraded", fromVersion, toVersion: target,
       installedVersion: fromVersion, backupPath: readUpgradeState(dataDir).backupPath,
       message: "已是目标版本。", updatedAt: Date.now(),
     });
-    return { ok: true, message: `已是 ${WECHATAUTO_VERSION}，无需升级。`, fromVersion, toVersion: WECHATAUTO_VERSION, autoRolledBack: false };
+    return { ok: true, message: `已是 GitHub 最新 release ${target}，无需升级。`, fromVersion, toVersion: target, autoRolledBack: false };
+  }
+  if (before.ok && compareWechatautoVersions(fromVersion, target) > 0) {
+    // 本地装的比 GitHub 最新 release 还新（比如手动装过更新版），不做自动降级。
+    return {
+      ok: true,
+      message: `当前 ${fromVersion} 已高于 GitHub 最新 release ${target}，无需升级（不会自动降级）。`,
+      fromVersion, toVersion: target, autoRolledBack: false,
+    };
   }
 
   onLog(`[deps] 备份 wechatauto ${fromVersion} …`);
   const backupPath = await backupPackage(python, dataDir, fromVersion);
   if (!backupPath) {
-    return { ok: false, message: "升级前备份失败，已中止升级（环境未改动）。", fromVersion, toVersion: WECHATAUTO_VERSION, autoRolledBack: false };
+    return { ok: false, message: "升级前备份失败，已中止升级（环境未改动）。", fromVersion, toVersion: target, autoRolledBack: false };
   }
 
   writeUpgradeState(dataDir, {
-    status: "in_progress", fromVersion, toVersion: WECHATAUTO_VERSION,
-    installedVersion: fromVersion, backupPath, message: "正在升级…", updatedAt: Date.now(),
+    status: "in_progress", fromVersion, toVersion: target,
+    installedVersion: fromVersion, backupPath, message: `正在升级到 ${target}…`, updatedAt: Date.now(),
   });
 
-  const result = await pipInstallVersion(python, WECHATAUTO_VERSION, onLog, onProgress);
+  const result = await pipInstallVersion(python, target, onLog, onProgress);
   const after = await checkDeps(config);
-  const upgraded = result.ok && after.ok && after.wechatautoVersion === WECHATAUTO_VERSION;
+  const upgraded = result.ok && after.ok && after.wechatautoVersion === target;
 
   if (upgraded) {
     const state: WechatautoUpgradeState = {
-      status: "upgraded", fromVersion, toVersion: WECHATAUTO_VERSION,
+      status: "upgraded", fromVersion, toVersion: target,
       installedVersion: after.wechatautoVersion, backupPath,
-      message: `已升级到 ${WECHATAUTO_VERSION}，可随时回退到 ${fromVersion}。`, updatedAt: Date.now(),
+      message: `已升级到 ${target}，可随时回退到 ${fromVersion}。`, updatedAt: Date.now(),
     };
     writeUpgradeState(dataDir, state);
-    return { ok: true, message: state.message, fromVersion, toVersion: WECHATAUTO_VERSION, autoRolledBack: false };
+    return { ok: true, message: state.message, fromVersion, toVersion: target, autoRolledBack: false };
   }
 
   // 升级失败或校验不通过 → 自动回退到物理备份。
@@ -444,17 +545,17 @@ export async function upgradeWechatauto(
   const verify = await checkDeps(config);
   const rolledBack = restored && verify.ok && verify.wechatautoVersion === fromVersion;
   writeUpgradeState(dataDir, {
-    status: rolledBack ? "rolled_back" : "failed", fromVersion, toVersion: WECHATAUTO_VERSION,
+    status: rolledBack ? "rolled_back" : "failed", fromVersion, toVersion: target,
     installedVersion: verify.wechatautoVersion || "未知", backupPath,
     message: rolledBack
-      ? `升级失败，已自动回退到 ${fromVersion}。原因：${result.message}`
-      : `升级失败且自动回退未成功，请手动回退或安装依赖。原因：${result.message}`,
+      ? `升级到 ${target} 失败，已自动回退到 ${fromVersion}。原因：${result.message}`
+      : `升级到 ${target} 失败且自动回退未成功，请手动回退或安装依赖。原因：${result.message}`,
     updatedAt: Date.now(),
   });
   return {
     ok: false,
     message: rolledBack ? `升级失败，已自动回退到 ${fromVersion}。${result.message}` : `升级失败且回退未完成：${result.message}`,
-    fromVersion, toVersion: WECHATAUTO_VERSION, autoRolledBack: rolledBack,
+    fromVersion, toVersion: target, autoRolledBack: rolledBack,
   };
 }
 

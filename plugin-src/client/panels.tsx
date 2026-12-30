@@ -588,10 +588,10 @@ export function WechatPanel(props: { api: Api }) {
       h("div", { className: "wc-section" },
         h("div", { className: "wc-card-title" }, "wechatauto 升级 / 回退"),
         h("p", { className: "wc-hint" },
-          "1.3.0.10 新增 kvcomm 离线派生图片密钥，收图不再依赖扫微信内存。升级前会自动物理备份，失败自动回退；升级后可一键回到升级前版本。"),
+          `升级目标取 GitHub 上 wechatauto-replica 的最新正式 release${upgradeInfo?.targetVersion ? `（当前 ${upgradeInfo.targetVersion}${upgradeInfo.targetSource === "fallback" ? "，查询失败时退回内置兜底版本" : ""}）` : ""}。升级前会自动物理备份，失败自动回退；升级后可一键回到升级前版本。`),
         upgradeInfo?.state
           ? h("p", { className: "wc-hint" },
-              `当前：${upgradeInfo.state.installedVersion || depsInfo?.wechatautoVersion || "—"} ｜ 目标：${upgradeInfo.targetVersion || "1.3.0.10"} ｜ 备份：${upgradeInfo.state.fromVersion || "无"}`)
+              `当前：${upgradeInfo.state.installedVersion || depsInfo?.wechatautoVersion || "—"} ｜ 目标：${upgradeInfo.targetVersion || "—"} ｜ 备份：${upgradeInfo.state.fromVersion || "无"}`)
           : null,
         upgradeInfo?.state?.message
           ? h("p", {
@@ -604,9 +604,9 @@ export function WechatPanel(props: { api: Api }) {
           h("button", {
             className: "wc-btn wc-btn-primary",
             disabled: busy || depsInstalling,
-            title: "升级到 1.3.0.10（升级前物理备份，失败自动回退）",
+            title: `升级到 GitHub 最新 release${upgradeInfo?.targetVersion ? ` ${upgradeInfo.targetVersion}` : ""}（升级前物理备份，失败自动回退）`,
             onClick: () => run(() => api.upgradeDeps()),
-          }, depsInstalling ? "处理中…" : "升级到 1.3.0.10"),
+          }, depsInstalling ? "处理中…" : `升级到最新版${upgradeInfo?.targetVersion ? `（${upgradeInfo.targetVersion}）` : ""}`),
           h("button", {
             className: "wc-btn",
             disabled: busy || depsInstalling || !upgradeInfo?.state?.backupPath,
@@ -616,7 +616,8 @@ export function WechatPanel(props: { api: Api }) {
           h("button", {
             className: "wc-btn",
             disabled: busy || depsInstalling,
-            onClick: () => run(() => api.upgradeState().then(setUpgradeInfo)),
+            title: "重新去 GitHub 查询最新 release",
+            onClick: () => run(() => api.upgradeState(true).then(setUpgradeInfo)),
           }, "刷新状态"),
         ),
       ),

@@ -299,12 +299,12 @@ export class Api {
   rollbackDeps(): Promise<{ running: boolean; message: string }> {
     return this.call("bridge.deps.rollback");
   }
-  upgradeState(): Promise<{ state: {
+  upgradeState(force = false): Promise<{ state: {
     status: "never" | "upgraded" | "rolled_back" | "in_progress" | "failed";
     fromVersion: string; toVersion: string; installedVersion: string;
     backupPath: string | null; message: string; updatedAt: number;
-  }; targetVersion: string }> {
-    return this.call("bridge.deps.upgradeState");
+  }; targetVersion: string; targetSource?: "github" | "fallback"; targetError?: string }> {
+    return this.call("bridge.deps.upgradeState", { force });
   }
   sendActive(peer: string, text: string): Promise<{ sent: boolean }> {
     return this.call("bridge.sendActive", { peer, text });

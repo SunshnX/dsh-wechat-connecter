@@ -25,10 +25,37 @@ async function loadDeps() {
   return import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
 }
 
-test("升级目标是 1.3.0.10，回退基线是 1.3.0.2", async () => {
+test("兜底升级目标是 1.3.0.10，回退基线是 1.3.0.2", async () => {
   const deps = await loadDeps();
   assert.equal(deps.WECHATAUTO_VERSION, "1.3.0.10");
   assert.equal(deps.WECHATAUTO_BASELINE_VERSION, "1.3.0.2");
+  assert.equal(deps.WECHATAUTO_RELEASES_REPO, "fanyuantaier/wechatauto-replica");
+});
+
+test("GitHub release 标签规整：去掉 v 前缀，拒绝非法标签", async () => {
+  const deps = await loadDeps();
+  assert.equal(deps.normalizeWechatautoTag("v1.3.0.16"), "1.3.0.16");
+  assert.equal(deps.normalizeWechatautoTag("1.3.0.10"), "1.3.0.10");
+  assert.equal(deps.normalizeWechatautoTag(" v1.3.0.11 "), "1.3.0.11");
+  assert.equal(deps.normalizeWechatautoTag("latest"), null);
+  assert.equal(deps.normalizeWechatautoTag("v1.3.0-rc1"), null);
+  assert.equal(deps.normalizeWechatautoTag(""), null);
+});
+
+test("版本号按段比较：1.3.0.16 > 1.3.0.10 > 1.3.0.2", async () => {
+  const deps = await loadDeps();
+  assert.equal(deps.compareWechatautoVersions("1.3.0.16", "1.3.0.10"), 1);
+  assert.equal(deps.compareWechatautoVersions("1.3.0.10", "1.3.0.2"), 1);
+  assert.equal(deps.compareWechatautoVersions("1.3.0.10", "1.3.0.10"), 0);
+  assert.equal(deps.compareWechatautoVersions("1.3.0.2", "1.3.0.16"), -1);
+  assert.equal(deps.compareWechatautoVersions("1.3", "1.3.0.0"), 0);
+});
+
+test("未查过 GitHub 时 cachedLatestWechatautoVersion 返回兜底版本", async () => {
+  const deps = await loadDeps();
+  const v = deps.cachedLatestWechatautoVersion();
+  assert.equal(v.version, "1.3.0.10");
+  assert.equal(v.source, "fallback");
 });
 
 test("无状态文件时 readUpgradeState 返回安全的 never 默认值", async () => {
