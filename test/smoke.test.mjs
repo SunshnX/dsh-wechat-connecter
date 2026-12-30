@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, existsSync, statSync } from "node:fs";
 
 test("host bundle exports the DSH plugin contract", async () => {
   const mod = await import("../lib/index.js");
@@ -16,4 +16,19 @@ test("client bundle registers via ModuleLoader", () => {
   assert.ok(src.includes("__ModuleLoader__.load"));
   assert.ok(src.includes("settings.section"));
   assert.ok(src.includes("dsh-wechat-connecter/management"));
+});
+
+test("插件图标已声明且文件存在（≤256 KiB）", () => {
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  assert.equal(pkg.icon, "icon.png");
+  const icon = new URL("../icon.png", import.meta.url);
+  assert.ok(existsSync(icon), "icon.png 应存在");
+  assert.ok(statSync(icon).size <= 256 * 1024, "icon 不得超过 256 KiB");
+  assert.ok(pkg.files.includes("icon.png"), "icon.png 应包含在发布文件列表中");
+});
+
+test("侧边栏快速入口已注册（main 面板 + sidebar.panellist）", () => {
+  const src = readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
+  assert.ok(src.includes("sidebar.panellist"), "应注册 sidebar.panellist 入口");
+  assert.ok(src.includes("wc-mainPanel"), "应渲染 main 面板容器");
 });

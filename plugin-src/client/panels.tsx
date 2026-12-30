@@ -23,6 +23,8 @@ function mergeLogs(existing: LogLine[], incoming: LogLine[]): LogLine[] {
 // CSS
 // ---------------------------------------------------------------------------
 const CSS = `
+.wc-mainPanel{box-sizing:border-box;height:100%;min-height:0;overflow-y:auto;display:flex;flex-direction:column;align-items:center;padding:28px clamp(24px,4vw,48px) 48px}
+.wc-mainPanel>*{width:100%;max-width:960px}
 .wc-root{display:flex;flex-direction:column;gap:16px;font-size:13px;color:var(--dsw-alias-label-primary,#e6e6e6);width:100%;max-width:760px}
 .wc-root *{box-sizing:border-box;min-width:0}
 .wc-card{border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.1));border-radius:12px;padding:16px 18px;display:flex;flex-direction:column;gap:12px;background:var(--dsw-alias-bg-layer-2,rgba(255,255,255,.02))}
