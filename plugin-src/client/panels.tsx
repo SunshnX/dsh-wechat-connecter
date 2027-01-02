@@ -11,7 +11,7 @@
 
 import * as React from "react";
 import { Api } from "./api";
-import { Badge, h, injectCss } from "./ui";
+import { Badge, Icon, h, injectCss, useWcTheme } from "./ui";
 import { StoreContext, useWechatStore, type TabKey } from "./store";
 import { ConnectionTab } from "./tabs/ConnectionTab";
 import { ChatTab } from "./tabs/ChatTab";
@@ -21,21 +21,22 @@ import { AutomationTab } from "./tabs/AutomationTab";
 
 injectCss();
 
-const TABS: Array<{ key: TabKey; label: string }> = [
-  { key: "connection", label: "连接" },
-  { key: "chat", label: "对话" },
-  { key: "persona", label: "角色" },
-  { key: "memory", label: "记忆" },
-  { key: "automation", label: "自动化" },
+const TABS: Array<{ key: TabKey; label: string; icon: string }> = [
+  { key: "connection", label: "连接", icon: "link" },
+  { key: "chat", label: "对话", icon: "chat" },
+  { key: "persona", label: "角色", icon: "user" },
+  { key: "memory", label: "记忆", icon: "database" },
+  { key: "automation", label: "自动化", icon: "zap" },
 ];
 
 export function WechatPanel(props: { api: Api }) {
   const store = useWechatStore(props.api);
   const [tab, setTab] = React.useState<TabKey>("connection");
+  const theme = useWcTheme();
   const cfg = store.config;
 
   if (!cfg) {
-    return h("div", { className: "wc-root" }, h("p", { className: "wc-hint" }, "加载中…"));
+    return h("div", { className: "wc-root", "data-wc-theme": theme }, h("p", { className: "wc-hint" }, "加载中…"));
   }
 
   const badge =
@@ -54,15 +55,20 @@ export function WechatPanel(props: { api: Api }) {
     { value: store },
     h(
       "div",
-      { className: "wc-root" },
+      { className: "wc-root", "data-wc-theme": theme },
       h(
         "header",
         { className: "wc-header" },
         h(
           "div",
           { className: "wc-brand" },
-          h("div", { className: "wc-brand-title" }, "微信连接器"),
-          h("div", { className: "wc-brand-sub" }, "把微信接入 DeepSeek Harness · 每个对端一个会话"),
+          h("span", { className: "wc-brand-mark" }, h(Icon, { name: "chat", size: 20 })),
+          h(
+            "div",
+            { className: "wc-brand-title-wrap" },
+            h("div", { className: "wc-brand-title" }, "微信连接器"),
+            h("div", { className: "wc-brand-sub" }, "把微信接入 DeepSeek Harness · 每个对端一个会话"),
+          ),
         ),
         h(
           "div",
@@ -89,6 +95,7 @@ export function WechatPanel(props: { api: Api }) {
               className: "wc-nav-item" + (tab === t.key ? " wc-nav-item-active" : ""),
               onClick: () => setTab(t.key),
             },
+            h(Icon, { name: t.icon, size: 15 }),
             t.label,
           ),
         ),

@@ -34,7 +34,7 @@ export function AutomationTab() {
     // -- 主动关心 --
     h(
       Card,
-      { title: "主动关心", desc: "没事时让模型主动找对方说句话：时机由规则判定，内容由模型自主决定（回复「(跳过)」则不发）。" },
+      { icon: "heart", title: "主动关心", desc: "没事时让模型主动找对方说句话：时机由规则判定，内容由模型自主决定（回复「(跳过)」则不发）。" },
       h(SettingRow, { title: "启用主动关心", checked: care?.enabled ?? false, onChange: (v) => setCare({ enabled: v }) }),
       h(SettingRow, {
         title: "搭话前看一眼朋友圈",
@@ -85,7 +85,7 @@ export function AutomationTab() {
     // -- 朋友圈 --
     h(
       Card,
-      { title: "朋友圈", desc: "读取本地缓存的时间线；提供 wechat_moments_read / wechat_moments_comment 两个工具，模型可在对话里按需调用。" },
+      { icon: "camera", title: "朋友圈", desc: "读取本地缓存的时间线；提供 wechat_moments_read / wechat_moments_comment 两个工具，模型可在对话里按需调用。" },
       h(SettingRow, { title: "启用朋友圈功能", desc: "总开关：关闭后朋友圈工具与自动循环都不生效", checked: moments?.enabled ?? true, onChange: (v) => setMoments({ enabled: v }) }),
       h(SettingRow, { title: "自动读取", desc: "定时读朋友圈，把新动态喂给模型，由其自主决定要不要评论", checked: moments?.autoRead ?? false, onChange: (v) => setMoments({ autoRead: v }) }),
       h("div", { className: "wc-grid" },

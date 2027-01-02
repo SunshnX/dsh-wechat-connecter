@@ -328,7 +328,7 @@ export function ChatTab() {
     // -- 基础与模型 --
     h(
       Card,
-      { title: "对话基础", desc: "机器人身份、模型路由、发送通道与图片/定时投递开关。" },
+      { icon: "chat", title: "对话基础", desc: "机器人身份、模型路由、发送通道与图片/定时投递开关。" },
       h(Field, { label: "机器人昵称（用于判断 @ / 点名）" },
         h("div", { className: "wc-input-group" },
           h("input", {
@@ -400,7 +400,7 @@ export function ChatTab() {
     // -- 私聊与群聊 --
     h(
       Card,
-      { title: "触发规则", desc: "什么时候回复、群聊怎么参与。" },
+      { icon: "zap", title: "触发规则", desc: "什么时候回复、群聊怎么参与。" },
       h("div", { className: "wc-section" },
         h("span", { className: "wc-label" }, "私聊"),
         h(SettingRow, { title: "私聊回复", checked: cfg.private.enabled, onChange: (v) => setPrivate({ enabled: v }) }),
@@ -429,7 +429,7 @@ export function ChatTab() {
     // -- 拟人化 --
     h(
       Card,
-      { title: "拟人化", desc: "把长回复拆成短气泡，按真人节奏发送。" },
+      { icon: "smile", title: "拟人化", desc: "把长回复拆成短气泡，按真人节奏发送。" },
       h(SettingRow, { title: "长回复拆成多条短气泡", desc: "像真人发微信一样分段", checked: cfg.humanize.splitLongReply, onChange: (v) => setHumanize({ splitLongReply: v }) }),
       h(SettingRow, { title: "仅去掉句尾句号", desc: "其他标点保留", checked: cfg.humanize.stripTrailingPunct, onChange: (v) => setHumanize({ stripTrailingPunct: v }) }),
       h(SettingRow, { title: "反鹦鹉学舌去重", desc: "不重复对方原话", checked: cfg.humanize.dedupeRepeat, onChange: (v) => setHumanize({ dedupeRepeat: v }) }),
@@ -468,7 +468,7 @@ export function ChatTab() {
     // -- 语音 --
     h(
       Card,
-      { title: "语音转文字", desc: "对方发的语音自动识别成文字（云端 ASR），发给模型时带 [语音消息] 标识。" },
+      { icon: "mic", title: "语音转文字", desc: "对方发的语音自动识别成文字（云端 ASR），发给模型时带 [语音消息] 标识。" },
       h(SettingRow, {
         title: "语音转文字",
         desc: s.voiceCred.source === "manual"

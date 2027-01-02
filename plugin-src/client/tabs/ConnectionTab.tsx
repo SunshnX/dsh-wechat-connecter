@@ -83,6 +83,7 @@ export function ConnectionTab() {
     h(
       Card,
       {
+        icon: "link",
         title: "微信桥接",
         desc: "本地 Python 桥接读取微信消息并通过桌面前台/后台通道发送；改账号或发送通道后需重启桥接生效。",
         actions: [
@@ -159,6 +160,7 @@ export function ConnectionTab() {
     h(
       Card,
       {
+        icon: "send",
         title: "发送与诊断",
         desc: "核对每条回复的回执状态、测试发送链路，或导出一份脱敏诊断包。",
         actions: [
@@ -225,6 +227,7 @@ export function ConnectionTab() {
     h(
       Card,
       {
+        icon: "terminal",
         title: "实时日志",
         actions: [
           h("label", { key: "auto", className: "wc-autoscroll", title: "新日志自动滚动到底部" },
@@ -254,7 +257,7 @@ export function ConnectionTab() {
     // -- 账号与更新 --
     h(
       Card,
-      { title: "账号与更新", desc: "固定微信账号（双开守卫）与插件版本更新。" },
+      { icon: "user", title: "账号与更新", desc: "固定微信账号（双开守卫）与插件版本更新。" },
       h(
         "div",
         { className: "wc-row", style: { alignItems: "flex-end" } },

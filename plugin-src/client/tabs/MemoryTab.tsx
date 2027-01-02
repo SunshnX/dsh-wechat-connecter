@@ -112,7 +112,7 @@ export function MemoryTab() {
     // -- 记忆设置 --
     h(
       Card,
-      { title: "长期记忆", desc: "文件式长期记忆：Agent 用 memory_read / memory_append / memory_rewrite 自主读写，并自动注入提示词。" },
+      { icon: "database", title: "长期记忆", desc: "文件式长期记忆：Agent 用 memory_read / memory_append / memory_rewrite 自主读写，并自动注入提示词。" },
       h(SettingRow, {
         title: "启用文件式长期记忆",
         checked: mem.enabled ?? true,
@@ -147,6 +147,7 @@ export function MemoryTab() {
     h(
       Card,
       {
+        icon: "share2",
         title: "记忆图谱",
         desc: "蓝色=作用域、橙色=核心记忆、绿色=主题记忆；节点越大关联越多。亮蓝线是正文显式链接，紫线是共享标签，淡线是归属关系。",
         actions: h("button", { className: "wc-btn wc-btn-sm", disabled: s.graphLoading, onClick: s.refreshGraph }, s.graphLoading ? "加载中…" : "刷新"),
@@ -159,7 +160,7 @@ export function MemoryTab() {
     // -- 已绑定会话 --
     h(
       Card,
-      { title: `已绑定会话 · ${s.sessions.length}`, desc: "每个微信对端对应一个 DSH 会话。私聊对端可「设为主人」（静默指令只认主人）；也可按对端暂停或覆盖发图/记忆/朋友圈/私聊策略。" },
+      { icon: "messageSquare", title: `已绑定会话 · ${s.sessions.length}`, desc: "每个微信对端对应一个 DSH 会话。私聊对端可「设为主人」（静默指令只认主人）；也可按对端暂停或覆盖发图/记忆/朋友圈/私聊策略。" },
       s.sessions.length === 0
         ? h("p", { className: "wc-hint" }, "还没有微信对端绑定到 DSH 会话。收到消息后会自动建立绑定。")
         : h(

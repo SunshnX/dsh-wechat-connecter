@@ -92,6 +92,7 @@ export function PersonaTab() {
     h(
       Card,
       {
+        icon: "user",
         title: "角色设定",
         desc: kind === "persona"
           ? "人设作为系统提示词注入微信会话（最高优先级），正文存为独立 .md 文件，可直接编辑、备份、分享。切换后对新会话生效，已有会话重启后生效。"
@@ -176,7 +177,7 @@ export function PersonaTab() {
     // -- 梗库 --
     h(
       Card,
-      { title: "自动懂梗（离线词库）", desc: "收到消息时先查本地词库，命中的梗把释义拼进本轮上下文，模型无需主动提问。" },
+      { icon: "tag", title: "自动懂梗（离线词库）", desc: "收到消息时先查本地词库，命中的梗把释义拼进本轮上下文，模型无需主动提问。" },
       h(SettingRow, {
         title: "启用自动懂梗",
         desc: s.loreList ? `当前词库 ${s.loreList.memesCount} 条` : "词库状态加载中…",
@@ -215,7 +216,7 @@ export function PersonaTab() {
     // -- Agent 预设 --
     h(
       Card,
-      { title: "新建会话的 Agent 预设", desc: "插件自动新建会话时挂载这个 Agent 预设（如「聊天模式」）。只影响之后新建的会话；选「不指定」则不挂任何预设。" },
+      { icon: "sliders", title: "新建会话的 Agent 预设", desc: "插件自动新建会话时挂载这个 Agent 预设（如「聊天模式」）。只影响之后新建的会话；选「不指定」则不挂任何预设。" },
       s.presetInfo && !s.presetInfo.available
         ? h(Notice, { kind: "info" }, "当前 DSH 没有 agentPresets 服务（需要 0.3.0+），此项不生效。")
         : h(Field, { label: "Agent 预设" },
