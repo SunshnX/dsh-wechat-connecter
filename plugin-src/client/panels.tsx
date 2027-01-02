@@ -1,7 +1,7 @@
 // Browser half — combined management page (bridge + persona + model).
 
 import * as React from "react";
-import { Api, type Config, type LogLine, type ModelListResult, type SessionBinding, type WorkspaceInfo, type GraphNode, type GraphEdge, type LoreList, type MomentPreview, type UpdateChannel, type GroupColdStartConfig, type GroupRuleConfig, type GroupMemberOverrideConfig, type SendTaskRecord, type SendTestResult, type DiagExportResult } from "./api";
+import { Api, type Config, type LogLine, type ModelListResult, type SessionBinding, type WorkspaceInfo, type GraphNode, type GraphEdge, type LoreList, type MomentPreview, type UpdateChannel, type GroupColdStartConfig, type GroupRuleConfig, type GroupMemberOverrideConfig, type SendTaskRecord, type SendTestResult, type DiagExportResult, type PeerOverrideConfig } from "./api";
 import { MemoryGraph3D } from "./graph3d";
 
 const h = React.createElement;
@@ -293,6 +293,10 @@ export function WechatPanel(props: { api: Api }) {
   const [diagIncludeLogs, setDiagIncludeLogs] = React.useState(false);
   const [diagBusy, setDiagBusy] = React.useState(false);
   const [diagResult, setDiagResult] = React.useState<DiagExportResult | null>(null);
+  // 按对端覆盖（v0.5.9）与机器人昵称提示
+  const [peerEditPeer, setPeerEditPeer] = React.useState("");
+  const [peerNotice, setPeerNotice] = React.useState<{ kind: "error" | "success"; text: string } | null>(null);
+  const [botNameNotice, setBotNameNotice] = React.useState<string | null>(null);
   // Agent 预设列表（DSH 0.3+；切到人设页时拉一次）
   const [presetInfo, setPresetInfo] = React.useState<{
     available: boolean;
@@ -537,6 +541,97 @@ export function WechatPanel(props: { api: Api }) {
       })
       .catch((e) => setSendNotice({ kind: "error", text: String(e?.message ?? e) }))
       .finally(() => setDiagBusy(false));
+  };
+
+  // -- 按对端覆盖（v0.5.9）-----------------------------------------------------
+  const peersCfg: Record<string, PeerOverrideConfig> = config.peers ?? {};
+  const savePeerOverride = (peer: string, next: PeerOverrideConfig) => {
+    const all: Record<string, PeerOverrideConfig> = { ...peersCfg };
+    const cleaned: PeerOverrideConfig = {};
+    for (const [k, v] of Object.entries(next)) {
+      if (v !== undefined) (cleaned as any)[k] = v;
+    }
+    if (Object.keys(cleaned).length) all[peer] = cleaned;
+    else delete all[peer];
+    setPeerNotice(null);
+    patch({ peers: all } as any)
+      .then(() => setPeerNotice({ kind: "success", text: `已更新对端设置：${peer}` }))
+      .catch((e: any) => setPeerNotice({ kind: "error", text: String(e?.message ?? e) }));
+  };
+
+  const useWechatNickname = () => {
+    setBotNameNotice(null);
+    api.selfNickname()
+      .then((r) => {
+        const n = String(r.nickname ?? "").trim();
+        if (!n) {
+          setBotNameNotice("没读到微信昵称（可能微信未登录或账号缓存无昵称），请手动填写电脑微信登录账号的昵称。");
+          return;
+        }
+        return patch({ botName: n }).then(() => setBotNameNotice(`已填入微信昵称：${n}`));
+      })
+      .catch((e) => setBotNameNotice(String(e?.message ?? e)));
+  };
+
+  const triBool = (value: boolean | undefined, globalValue: boolean, onChange: (v: boolean | undefined) => void) =>
+    h("select", {
+      className: "wc-select",
+      value: value === undefined ? "" : value ? "on" : "off",
+      onChange: (e: any) => {
+        const v = e.target.value;
+        onChange(v === "" ? undefined : v === "on");
+      },
+    },
+      h("option", { value: "" }, `跟随全局（${globalValue ? "开" : "关"}）`),
+      h("option", { value: "on" }, "开启"),
+      h("option", { value: "off" }, "关闭"),
+    );
+
+  const renderPeerEditor = (s: SessionBinding) => {
+    const peer = s.peer;
+    const o = peersCfg[peer] ?? {};
+    const field = (label: string, node: any) =>
+      h("div", { className: "wc-field", style: { minWidth: "180px" } }, h("span", { className: "wc-label" }, label), node);
+    return h(
+      "div",
+      { className: "wc-section", style: { marginTop: "4px" } },
+      h(SettingRow, {
+        title: "暂停该对端",
+        desc: "暂停后该聊天发来的消息直接忽略（不建会话、不调模型、不回复），绑定与历史保留；恢复后只处理新消息",
+        checked: Boolean(o.paused),
+        onChange: (v) => savePeerOverride(peer, { ...o, paused: v ? true : undefined }),
+      }),
+      h("div", { className: "wc-row" },
+        field("把图片发给模型", triBool(o.sendImages, config.media?.sendImages !== false, (v) => savePeerOverride(peer, { ...o, sendImages: v }))),
+        field("长期记忆", triBool(o.memoryEnabled, config.memory.enabled !== false, (v) => savePeerOverride(peer, { ...o, memoryEnabled: v }))),
+        field("朋友圈工具", triBool(o.momentsEnabled, config.moments.enabled !== false, (v) => savePeerOverride(peer, { ...o, momentsEnabled: v }))),
+        s.binding.peerType === "contact"
+          ? field("私聊回复策略", h("select", {
+              className: "wc-select",
+              value: o.replyStrategy ?? "",
+              onChange: (e: any) => savePeerOverride(peer, { ...o, replyStrategy: e.target.value === "" ? undefined : (e.target.value as "always" | "mention") }),
+            },
+              h("option", { value: "" }, `跟随全局（${config.private.replyStrategy === "mention" ? "仅点名" : "始终回复"}）`),
+              h("option", { value: "always" }, "始终回复"),
+              h("option", { value: "mention" }, "仅点名/触发词时回复"),
+            ))
+          : null,
+      ),
+      Object.keys(o).length > 0
+        ? h("div", { className: "wc-actions" },
+            h("button", {
+              className: "wc-btn wc-btn-danger",
+              onClick: () => {
+                setPeerNotice(null);
+                const all = { ...peersCfg };
+                delete all[peer];
+                patch({ peers: all } as any)
+                  .then(() => setPeerNotice({ kind: "success", text: "已清除该对端覆盖" }))
+                  .catch((e: any) => setPeerNotice({ kind: "error", text: String(e?.message ?? e) }));
+              },
+            }, "清除该对端覆盖"))
+        : null,
+    );
   };
 
   const numInput = (
@@ -1198,7 +1293,24 @@ export function WechatPanel(props: { api: Api }) {
         "div",
         { className: "wc-field" },
         h("span", { className: "wc-label" }, "机器人昵称（用于判断 @ / 点名）"),
-        h("input", { className: "wc-input", value: config.botName, placeholder: "小鲸", onChange: (e: any) => patch({ botName: e.target.value }) }),
+        h(
+          "div",
+          { className: "wc-input-group" },
+          h("input", {
+            className: "wc-input",
+            value: config.botName,
+            placeholder: "小鲸（填电脑微信登录账号的昵称）",
+            onChange: (e: any) => { setBotNameNotice(null); patch({ botName: e.target.value }); },
+          }),
+          h("button", {
+            className: "wc-btn",
+            disabled: status !== "running",
+            title: status !== "running" ? "桥接运行中才能读取微信昵称" : "读取电脑微信登录账号的昵称并填入",
+            onClick: useWechatNickname,
+          }, "使用微信昵称"),
+        ),
+        botNameNotice ? h("p", { className: "wc-hint" }, botNameNotice) : null,
+        !config.botName ? h("p", { className: "wc-hint" }, "留空会降低群聊 @ 判定准确度，建议填写或点「使用微信昵称」自动填入。") : null,
       ),
       h(SettingRow, { title: "私聊回复", checked: config.private.enabled, onChange: (v) => patch({ private: { ...config.private, enabled: v } } as any) }),
       h(SettingRow, { title: "私聊消息带时间戳", desc: "每条消息前加发送时间（如 [2026-12-07 22:56:47]），避免模型把不同时段的消息混为一时，导致回复时间错乱", checked: config.private.timestamp ?? true, onChange: (v) => patch({ private: { ...config.private, timestamp: v } } as any) }),
@@ -1302,11 +1414,15 @@ export function WechatPanel(props: { api: Api }) {
         h("button", { className: "wc-btn", onClick: resetWorkspace }, "恢复默认"),
         workspaceNotice ? h("span", { className: workspaceNotice.kind === "error" ? "wc-error" : "wc-success" }, workspaceNotice.text) : null,
       ),
+      workspaceInfo?.fallback
+        ? h("p", { className: "wc-error" },
+            `⚠ 配置的目录无效（${workspaceInfo.reason === "not-absolute" ? "不是绝对路径" : "不存在或不是目录"}），已回退默认工作区：${workspaceInfo.effective}。请修正路径或点「恢复默认」。`)
+        : null,
       h(
         "p",
         { className: "wc-hint" },
         `当前生效：${workspaceInfo?.effective ?? "…"}` +
-        (workspaceInfo?.custom ? "" : `（默认）`) +
+        (workspaceInfo?.custom ? (workspaceInfo?.configuredValid === false ? "（配置无效，已回退默认）" : "（自定义）") : "（默认）") +
         ` ｜ 微信对端新建会话会在此目录下运行；修改只影响之后新建的会话，已有会话保持原目录。`,
       ),
     ),
@@ -1672,40 +1788,59 @@ export function WechatPanel(props: { api: Api }) {
         : h(
             "div",
             { className: "wc-sessions" },
-            sessions.map((s) =>
-              h(
+            sessions.map((s) => {
+              const po = peersCfg[s.peer] ?? {};
+              const opened = peerEditPeer === s.peer;
+              const overridden = Object.keys(po).length > 0;
+              return h(
                 "div",
-                { className: "wc-session-row", key: s.peer },
-                h("span", { className: "wc-session-peer" }, s.peer),
-                h("span", { className: "wc-session-id" }, s.binding.sessionId),
-                s.binding.peerType === "contact"
-                  ? (config.ownerPeerId === s.peer
-                      ? h(React.Fragment, null,
-                          h("span", { key: "owner", className: "wc-badge" }, "主人"),
-                          h("button", { key: "ownerbtn", className: "wc-btn", onClick: () => setOwnerPeer("") }, "取消主人"),
-                        )
-                      : h("button", { key: "ownerbtn", className: "wc-btn", title: "设为「主人」：静默指令与后续文件回传只认主人", onClick: () => setOwnerPeer(s.peer) }, "设为主人"))
-                  : null,
-                h("button", {
-                  className: "wc-btn wc-btn-danger",
-                  title: "清空后，下次该对端发消息会用全新会话，之前的聊天记忆不再保留",
-                  onClick: () => {
-                    if (window.confirm(`清空与「${s.peer}」的对话记忆？\n\n该对端下次发消息会开启全新会话，之前的上下文将不再保留。`)) {
-                      api.clearMemory(s.peer)
-                        .then((list) => { setSessions(list); void refreshStatus(); })
-                        .catch((e) => window.alert(String(e?.message ?? e)));
-                    }
-                  },
-                }, "清空记忆"),
-                h("button", { className: "wc-btn wc-btn-danger", onClick: () => api.unbindSession(s.peer).then(setSessions) }, "解绑"),
-              ),
-            ),
+                { className: "wc-session-row", key: s.peer, style: { flexDirection: "column", alignItems: "stretch", gap: "4px" } },
+                h(
+                  "div",
+                  { className: "wc-row", style: { justifyContent: "space-between", alignItems: "center" } },
+                  h("span", {},
+                    h("span", { className: "wc-session-peer" }, s.peer),
+                    " ",
+                    po.paused ? h("span", { className: "wc-badge" }, "已暂停") : null,
+                    overridden && !po.paused ? h("span", { className: "wc-badge" }, "已覆盖") : null,
+                  ),
+                  h("span", { className: "wc-session-id" }, s.binding.sessionId),
+                  h("span", { style: { display: "inline-flex", gap: "6px", alignItems: "center" } },
+                    s.binding.peerType === "contact"
+                      ? (config.ownerPeerId === s.peer
+                          ? h(React.Fragment, null,
+                              h("span", { key: "owner", className: "wc-badge" }, "主人"),
+                              h("button", { key: "ownerbtn", className: "wc-btn", onClick: () => setOwnerPeer("") }, "取消主人"),
+                            )
+                          : h("button", { key: "ownerbtn", className: "wc-btn", title: "设为「主人」：静默指令与后续文件回传只认主人", onClick: () => setOwnerPeer(s.peer) }, "设为主人"))
+                      : null,
+                    h("button", { className: "wc-btn", onClick: () => setPeerEditPeer(opened ? "" : s.peer) }, opened ? "收起" : "按对端设置"),
+                    h("button", {
+                      className: "wc-btn wc-btn-danger",
+                      title: "清空后，下次该对端发消息会用全新会话，之前的聊天记忆不再保留",
+                      onClick: () => {
+                        if (window.confirm(`清空与「${s.peer}」的对话记忆？\n\n该对端下次发消息会开启全新会话，之前的上下文将不再保留。`)) {
+                          api.clearMemory(s.peer)
+                            .then((list) => { setSessions(list); void refreshStatus(); })
+                            .catch((e) => window.alert(String(e?.message ?? e)));
+                        }
+                      },
+                    }, "清空记忆"),
+                    h("button", { className: "wc-btn wc-btn-danger", onClick: () => api.unbindSession(s.peer).then(setSessions) }, "解绑"),
+                  ),
+                ),
+                opened ? renderPeerEditor(s) : null,
+              );
+            }),
           ),
       sessions.length > 0
-        ? h("p", { className: "wc-hint" }, "「清空记忆」会让该对端下次发消息时开启全新会话，此前上下文不再保留（正在回复时无法清空）。私聊对端可「设为主人」：静默指令与后续文件回传只认主人。")
+        ? h("p", { className: "wc-hint" }, "「清空记忆」会让该对端下次发消息时开启全新会话，此前上下文不再保留（正在回复时无法清空）。私聊对端可「设为主人」：静默指令与后续文件回传只认主人；「按对端设置」可单独暂停/控制发图、记忆、朋友圈与私聊策略。")
         : null,
       groupNotice
         ? h("p", { className: groupNotice.kind === "error" ? "wc-error" : "wc-success" }, groupNotice.text)
+        : null,
+      peerNotice
+        ? h("p", { className: peerNotice.kind === "error" ? "wc-error" : "wc-success" }, peerNotice.text)
         : null,
     ),
 

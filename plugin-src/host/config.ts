@@ -11,6 +11,20 @@ import { createSecretsStore, hardenFile, type SecretsStore } from "./secrets.js"
 
 export type SendMode = "front" | "bg" | "auto";
 
+/** 按对端覆盖（config.peers[peer]）。缺省字段跟随全局配置；全部宿主侧生效。 */
+export interface PeerOverride {
+  /** 暂停该对端：收到的消息直接忽略（不建会话、不调模型、不回复），保留绑定与历史。 */
+  paused?: boolean;
+  /** 是否把图片发给模型（覆盖 media.sendImages） */
+  sendImages?: boolean;
+  /** 是否启用记忆注入/记忆工具（覆盖 memory.enabled） */
+  memoryEnabled?: boolean;
+  /** 是否给该对端开放朋友圈工具（覆盖 moments.enabled） */
+  momentsEnabled?: boolean;
+  /** 仅私聊：回复策略（覆盖 private.replyStrategy） */
+  replyStrategy?: "always" | "mention";
+}
+
 export interface PrivateChatConfig {
   enabled: boolean;
   /** 私聊回复策略：always 始终回复；mention 仅在包含点名/触发词时回复。 */
@@ -266,6 +280,8 @@ export interface WechatConnecterConfig {
   private: PrivateChatConfig;
   group: GroupChatConfig;
   humanize: HumanizeConfig;
+  /** 按对端覆盖：key 为对端 wxid */
+  peers: Record<string, PeerOverride>;
   persona: PersonaConfig;
   github: GithubConfig;
 }
@@ -353,6 +369,7 @@ export function defaultConfig(): WechatConnecterConfig {
         小鲸: DEFAULT_PERSONA_CARD,
       },
     },
+    peers: {},
     worldbook: { active: "", maxChars: 1500 },
     memes: { enabled: true },
     github: {
@@ -397,6 +414,21 @@ export function normalizeConfig(input: unknown): WechatConnecterConfig {
   }
   // ownerPeerId 只接受字符串（空 = 未指定主人）。
   merged.ownerPeerId = typeof u.ownerPeerId === "string" ? u.ownerPeerId.trim() : "";
+  // 按对端覆盖：只保留已知字段且类型正确的项，空对象不入库。
+  const peers: Record<string, PeerOverride> = {};
+  if (isObj(u.peers)) {
+    for (const [peer, raw] of Object.entries(u.peers)) {
+      if (!peer || !isObj(raw)) continue;
+      const o: PeerOverride = {};
+      if (typeof raw.paused === "boolean") o.paused = raw.paused;
+      if (typeof raw.sendImages === "boolean") o.sendImages = raw.sendImages;
+      if (typeof raw.memoryEnabled === "boolean") o.memoryEnabled = raw.memoryEnabled;
+      if (typeof raw.momentsEnabled === "boolean") o.momentsEnabled = raw.momentsEnabled;
+      if (raw.replyStrategy === "always" || raw.replyStrategy === "mention") o.replyStrategy = raw.replyStrategy;
+      if (Object.keys(o).length) peers[peer] = o;
+    }
+  }
+  merged.peers = peers;
   // Coerce enums to valid values.
   if (merged.sendMode !== "front" && merged.sendMode !== "bg" && merged.sendMode !== "auto") {
     merged.sendMode = "auto";
@@ -463,12 +495,18 @@ export function createConfigStore(baseDir: string): ConfigStore {
   mkdirSync(dirname(configPath), { recursive: true });
   const secrets: SecretsStore = createSecretsStore(baseDir);
 
-  /** 写盘时把敏感字段剥掉：config.json 永远不含 Key。 */
+  /** 写盘时把敏感字段剥掉：config.json 永远不含 Key；写完立刻回读校验，失败抛错。 */
   const persistConfig = (cfg: WechatConnecterConfig) => {
     const voice = { ...(cfg.voice ?? ({} as WechatConnecterConfig["voice"])) };
     delete (voice as any).apiKey;
     const onDisk = { ...cfg, voice };
-    writeFileSync(configPath, JSON.stringify(onDisk, null, 2), "utf8");
+    const json = JSON.stringify(onDisk, null, 2);
+    writeFileSync(configPath, json, "utf8");
+    // 回读校验：确认落盘内容可解析且关键字段一致，否则视为保存失败。
+    const readBack = JSON.parse(readFileSync(configPath, "utf8"));
+    if (!readBack || typeof readBack !== "object" || readBack.botName !== onDisk.botName || readBack.sendMode !== onDisk.sendMode) {
+      throw new Error("config.json 回读校验失败");
+    }
     // config.json 里有人设、微信 ID 等隐私内容，也收紧到仅当前用户可读。
     hardenFile(configPath);
   };
@@ -494,7 +532,13 @@ export function createConfigStore(baseDir: string): ConfigStore {
     }
     // 内存里保留明文供 ASR 使用；落盘时会被剥离。
     cfg.voice.apiKey = secrets.get().voiceApiKey ?? "";
-    if (migrated) persistConfig(cfg);
+    if (migrated) {
+      try {
+        persistConfig(cfg);
+      } catch (error) {
+        console.error("[dsh-wechat-connecter] failed to persist migrated config:", error);
+      }
+    }
     return cfg;
   };
 
@@ -514,10 +558,21 @@ export function createConfigStore(baseDir: string): ConfigStore {
       const normalized = normalizeConfig(next);
       // Key 进 secrets，config.json 只留空位。
       const key = String(normalized.voice?.apiKey ?? "");
-      if (key !== (secrets.get().voiceApiKey ?? "")) secrets.patch({ voiceApiKey: key });
+      const prevKey = secrets.get().voiceApiKey ?? "";
+      normalized.voice.apiKey = key;
+      // 先写盘并回读校验，成功后才切换内存配置；失败抛错并保留旧设置（不再先改内存假装成功）。
+      try {
+        persistConfig(normalized);
+      } catch (error) {
+        throw new Error(`保存配置失败（已保留原设置）：${String(error)}`);
+      }
+      try {
+        if (key !== prevKey) secrets.patch({ voiceApiKey: key });
+      } catch (error) {
+        try { persistConfig(config); } catch { /* ignore */ }
+        throw new Error(`保存凭据失败（已保留原设置）：${String(error)}`);
+      }
       config = normalized;
-      config.voice.apiKey = key;
-      persistConfig(config);
       return config;
     },
     patch(patch) {

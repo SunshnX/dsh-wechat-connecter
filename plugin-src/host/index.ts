@@ -27,6 +27,7 @@ import { deleteMarkdown, listMarkdown, markdownSize, parseWorldbook, readMarkdow
 import { countMemes, loadMemeBook } from "./memes";
 import { humanizeReply, shouldReply } from "./reply";
 import { coldStartDue, effectiveGroupRule, emptyGroupState, evaluateGroupReply, isNamedAtBot, isSilenceCommand, localDayKey, normalizeGroupState, type GroupReplyState } from "./group-rules";
+import { evaluateWorkspace, resolvePeerPolicy } from "./peer-policy";
 import { BridgeProcess, type InboundMessage, type LogLine, type BridgeSendResult, type SendReceipt } from "./bridge";
 import { buildDiagnosticsReport, type DiagnosticsSendTask } from "./diagnostics";
 import { checkDeps, installDeps, resolvePython, diagnosePywin32, repairPywin32, upgradeWechatauto, rollbackWechatauto, readUpgradeState, fetchLatestWechatautoVersion, cachedLatestWechatautoVersion, type DepsProgress } from "./deps";
@@ -196,6 +197,7 @@ const Config = z
         cards: z.dict(z.string(), z.string()).default({}),
       })
       .default({ active: "小鲸", cards: {} }),
+    peers: z.dict(z.any()).default({}),
     github: z
       .object({
         repo: z.string().default("SunshnX/dsh-wechat-connecter"),
@@ -240,7 +242,15 @@ function apply(ctx: any, _config: unknown) {
   function refreshMemory() {
     try {
       memoryHandle?.close();
-      memoryHandle = installMemory(ctx, () => store.config.memory, {
+      // 记忆配置按对端生效：对端设置了 memoryEnabled=false 时，注入与工具都按「总开关关闭」处理。
+      memoryHandle = installMemory(ctx, () => {
+        const mem = store.config.memory;
+        const peer = peerScope.getStore();
+        if (peer && !resolvePeerPolicy(store.config, peer).memoryEnabled) {
+          return { ...mem, enabled: false };
+        }
+        return mem;
+      }, {
         info: (s) => logger.info?.(s),
         warn: (s) => logger.warn?.(s),
       }, () => peerScope.getStore() ?? "global");
@@ -251,10 +261,34 @@ function apply(ctx: any, _config: unknown) {
   }
   refreshMemory();
 
-  // 有效工作区：自定义目录（绝对路径）优先，否则回退默认目录。
+  // 有效工作区：自定义目录（绝对路径且存在）优先；无效 / 不存在时回退默认目录
+  // 并打 warn（不让新建会话失败），UI 通过 workspace.info 显示回退提示。
+  function workspaceStatus() {
+    const st = evaluateWorkspace(store.config.workspace ?? "", defaultWorkspaceDir);
+    if (st.fallback) {
+      diagOnce(
+        `workspace-invalid:${st.configured}:${st.reason}`,
+        "warn",
+        `配置的工作区无效（${st.reason}：${st.configured}），已回退默认工作区：${st.effective}`,
+      );
+    }
+    return st;
+  }
+
   function resolveWorkspace(): string {
-    const custom = (store.config.workspace ?? "").trim();
-    return custom && isAbsolute(custom) ? resolve(custom) : defaultWorkspaceDir;
+    return workspaceStatus().effective;
+  }
+
+  function workspaceInfoValue() {
+    const st = workspaceStatus();
+    return {
+      custom: (store.config.workspace ?? "").trim(),
+      effective: st.effective,
+      default: defaultWorkspaceDir,
+      configuredValid: st.configuredValid,
+      fallback: st.fallback,
+      reason: st.reason,
+    };
   }
 
   const bridge = new BridgeProcess(store.config);
@@ -492,7 +526,12 @@ function apply(ctx: any, _config: unknown) {
   const momentsDispose = installMomentsTools(ctx, {
     bridge: { get status() { return bridge.status; }, request: (cmd, t) => bridge.request(cmd, t) },
     log: (level, text) => log(level, text),
-    getEnabled: () => store.config.moments?.enabled !== false,
+    getEnabled: () => {
+      if (store.config.moments?.enabled === false) return false;
+      const peer = peerScope.getStore();
+      if (peer && !resolvePeerPolicy(store.config, peer).momentsEnabled) return false;
+      return true;
+    },
   });
 
   // -- agent creation / resume ---------------------------------------------
@@ -1209,6 +1248,7 @@ function apply(ctx: any, _config: unknown) {
       }
       const candidate = targets.find((peer) => {
         if (inFlightPeers.has(peer)) return false;
+        if (resolvePeerPolicy(store.config, peer).paused) return false;
         const last = lastReplied.get(peer) ?? 0;
         return now - last > quietMs;
       });
@@ -1314,6 +1354,7 @@ function apply(ctx: any, _config: unknown) {
       const groups = sessionMap.list().filter((s) => s.binding?.peerType === "group" || s.peer.endsWith("@chatroom"));
       for (const g of groups) {
         const peer = g.peer;
+        if (resolvePeerPolicy(store.config, peer).paused) continue;
         const rule = effectiveGroupRule(store.config, peer);
         const cs = rule.coldStart;
         if (!cs?.enabled) continue;
@@ -1587,7 +1628,7 @@ function apply(ctx: any, _config: unknown) {
       // 关键：必须先经 attachments.saveImages() 存成 DSH 附件引用，再以
       // `{ type:"image", attachment: ref }` 投递；直接塞 base64 会被降级成文本，
       // 导致模型传输失败（DeepSeek Messages transport failed）。
-      const imageInputs = store.config.media?.sendImages !== false && Array.isArray(msg.images) && msg.images.length
+      const imageInputs = resolvePeerPolicy(store.config, peer).sendImages && Array.isArray(msg.images) && msg.images.length
         ? (msg.images as string[]).map(localImageAsDataUrl).filter((x): x is { mediaType: string; data: string } => Boolean(x))
         : [];
       // 先把图片转成附件引用块（异步，可能失败）；失败则退回纯文字。
@@ -1772,6 +1813,12 @@ function apply(ctx: any, _config: unknown) {
     const peerType: PeerType = msg.peerType === "group" ? "group" : "contact";
     const peer = msg.username;
 
+    // 按对端暂停：直接忽略（不攒批、不建会话、不调模型、不回复），绑定与历史保留。
+    if (resolvePeerPolicy(store.config, peer).paused) {
+      log("debug", `对端 ${peer} 已暂停，忽略本条消息：${truncate(msg.content)}`);
+      return;
+    }
+
     // /update（兼容旧写法 /updata）指令：只执行更新，不投给模型。
     // 必须在合并缓冲和 shouldReply 之前拦截，否则会被加上时间戳、被连发合并、
     // 或被「未满足回复规则」直接丢掉。
@@ -1873,7 +1920,10 @@ function apply(ctx: any, _config: unknown) {
         botName: cfg.botName,
         botParticipatedRecently: (lastReplied.get(peer) ?? 0) > Date.now() - 10 * 60 * 1000,
       };
-      if (!shouldReply(cfg, meta)) {
+      // 私聊策略支持按对端覆盖（config.peers[peer].replyStrategy）。
+      const policy = resolvePeerPolicy(cfg, peer);
+      const cfgForPrivate = { ...cfg, private: { ...cfg.private, replyStrategy: policy.replyStrategy } };
+      if (!shouldReply(cfgForPrivate, meta)) {
         log("debug", `收到 ${peer} 的消息，但未满足回复规则（私聊开关/提及规则），已忽略`);
         return;
       }
@@ -1901,8 +1951,10 @@ function apply(ctx: any, _config: unknown) {
   // 图片由微信客户端异步导出成功后补投：走和普通消息一样的队列/拟人化/投递链路，
   // 让用户看到模型对这张图的回应。补投消息正文为空占位，图片作为多模态块附上。
   bridge.onImageReady = (msg: InboundMessage) => {
-    if (!store.config.enabled || !store.config.media?.sendImages) return;
-    if (!msg.username || !msg.images?.length) return;
+    if (!store.config.enabled || !msg.username || !msg.images?.length) return;
+    // 按对端覆盖：暂停 / 关闭发图时不补投图片。
+    const policy = resolvePeerPolicy(store.config, msg.username);
+    if (policy.paused || !policy.sendImages) return;
     log("info", `图片导出完成，补投到 ${msg.username}：${truncate(msg.content || "[图片]")}`);
     const peerType: PeerType = msg.username.endsWith("@chatroom") ? "group" : "contact";
     enqueueProcess(msg.username, peerType, msg);
@@ -2628,7 +2680,12 @@ function apply(ctx: any, _config: unknown) {
               );
             }
           }
-          const next = store.patch(patch);
+          let next: WechatConnecterConfig;
+          try {
+            next = store.patch(patch);
+          } catch (error) {
+            return fail("config-save-failed", `保存配置失败，仍使用旧设置：${String((error as any)?.message ?? error)}`);
+          }
           // 记忆配置变更 → 热重建注入/工具（text 已是函数，这里主要为 enabled/order 变更）。
           if ("memory" in patch) refreshMemory();
           // 朋友圈配置变更 → 重新调度自动循环。
@@ -2640,14 +2697,7 @@ function apply(ctx: any, _config: unknown) {
           return { ok: true, value: sanitizeConfig(next) };
         }
         case "workspace.info": {
-          return {
-            ok: true,
-            value: {
-              custom: (store.config.workspace ?? "").trim(),
-              effective: resolveWorkspace(),
-              default: defaultWorkspaceDir,
-            },
-          };
+          return { ok: true, value: workspaceInfoValue() };
         }
         case "workspace.set": {
           const w = String(payload?.workspace ?? "").trim();
@@ -2660,14 +2710,13 @@ function apply(ctx: any, _config: unknown) {
             }
           }
           store.patch({ workspace: w });
-          return {
-            ok: true,
-            value: {
-              custom: w,
-              effective: resolveWorkspace(),
-              default: defaultWorkspaceDir,
-            },
-          };
+          return { ok: true, value: workspaceInfoValue() };
+        }
+        case "account.info": {
+          // 本机微信账号自己的昵称（「使用微信昵称」按钮核对 botName 用）。
+          if (bridge.status !== "running") return fail("not-running", "桥接未运行，无法读取微信昵称。");
+          const info = await bridge.selfInfo();
+          return { ok: true, value: { wxid: info.wxid, nickname: info.nickname, botName: store.config.botName } };
         }
         // 可用 Agent 预设列表（DSH 0.3+ agentPresets 服务），设置页下拉用。
         case "agentPresets.list": {

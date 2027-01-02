@@ -181,6 +181,8 @@ export interface Config {
     repo: string;
     checkUpdate: boolean;
   };
+  /** 按对端覆盖（key 为对端 wxid）。 */
+  peers?: Record<string, PeerOverrideConfig>;
 }
 
 export interface LogLine {
@@ -243,6 +245,11 @@ export interface WorkspaceInfo {
   custom: string;
   effective: string;
   default: string;
+  /** 配置的自定义目录是否有效（存在且是目录）。 */
+  configuredValid?: boolean;
+  /** 配置目录无效时是否已回退默认目录。 */
+  fallback?: boolean;
+  reason?: string;
 }
 
 export interface GroupColdStartConfig {
@@ -285,6 +292,15 @@ export interface DiagExportResult {
   path: string;
   bytes: number;
   includeLogs: boolean;
+}
+
+/** 按对端覆盖（config.peers[peer]）。 */
+export interface PeerOverrideConfig {
+  paused?: boolean;
+  sendImages?: boolean;
+  memoryEnabled?: boolean;
+  momentsEnabled?: boolean;
+  replyStrategy?: "always" | "mention";
 }
 
 export interface GroupMemberOverrideConfig {
@@ -473,6 +489,10 @@ export class Api {
   /** 指定 / 取消主人私聊（peer 传空串 = 取消）。 */
   setOwner(peer: string): Promise<{ ownerPeerId: string; config: Config }> {
     return this.call("owner.set", { peer });
+  }
+  /** 读取本机微信账号自己的昵称（「使用微信昵称」按钮用；桥接需运行）。 */
+  selfNickname(): Promise<{ wxid: string; nickname: string; botName: string }> {
+    return this.call("account.info");
   }
   unbindSession(peer: string): Promise<SessionBinding[]> {
     return this.call("sessions.unbind", { peer });
