@@ -28,6 +28,15 @@ function checkFile(path, earlyReturnPattern) {
   );
 }
 
-test("panels.tsx 的 hooks 全部位于 `if (!config) return` 之前", () => {
-  checkFile("../plugin-src/client/panels.tsx", /if \(!config\) return/);
+test("panels.tsx 的 hooks 全部位于 `if (!cfg) return` 之前", () => {
+  checkFile("../plugin-src/client/panels.tsx", /if \(!cfg\)/);
+});
+
+test("各 tab 页面里 hooks 都在任何条件 return 之前（无中途早退）", () => {
+  for (const file of ["ConnectionTab", "ChatTab", "PersonaTab", "MemoryTab", "AutomationTab"]) {
+    const lines = readFileSync(new URL(`../plugin-src/client/tabs/${file}.tsx`, import.meta.url), "utf8").split(/\r?\n/);
+    // 这些组件不允许出现顶层 early return；有的话必须改成条件渲染。
+    const early = lines.findIndex((l) => /^\s+if \(!.+\) return /.test(l));
+    assert.equal(early, -1, `${file}.tsx 不应有 early return（第 ${early + 1} 行），请用条件渲染`);
+  }
 });
