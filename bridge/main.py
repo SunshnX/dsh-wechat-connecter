@@ -221,6 +221,34 @@ def main() -> int:
                 except Exception as exc:  # noqa: BLE001
                     emit("listener_diag_result", requestId=cmd.get("requestId"), error=str(exc))
                 continue
+            if cmd_type == "group_members":
+                # 查群成员名单（管理页做成员级回复规则用）。
+                try:
+                    who = str(cmd.get("who", "") or "")
+                    members = []
+                    for m in (db.get_group_members(who) or []):
+                        uname = str(m.get("username") or "").strip()
+                        if not uname:
+                            continue
+                        name = str(m.get("remark") or m.get("nick_name") or m.get("name") or "").strip()
+                        members.append({"username": uname, "name": name or uname})
+                    emit("group_members_result", requestId=cmd.get("requestId"), members=members)
+                except Exception as exc:  # noqa: BLE001
+                    log("warn", f"读取群成员失败：{exc}")
+                    emit("group_members_result", requestId=cmd.get("requestId"), members=[], error=str(exc)[:200])
+            elif cmd_type == "self_info":
+                # 本机账号自己的昵称（管理页「使用微信昵称」核对 botName 用）。
+                try:
+                    my = str(getattr(db, "wxid", "") or "")
+                    nick = ""
+                    try:
+                        nick = str(db.get_nickname(my) or "").strip()
+                    except Exception:
+                        nick = ""
+                    emit("self_info_result", requestId=cmd.get("requestId"),
+                         wxid=my, nickname=nick, account=str(getattr(db, "account", "") or ""))
+                except Exception as exc:  # noqa: BLE001
+                    emit("self_info_result", requestId=cmd.get("requestId"), wxid="", nickname="", error=str(exc)[:200])
             if cmd_type == "send":
                 who = str(cmd.get("who", ""))
                 text = str(cmd.get("text", ""))
@@ -438,13 +466,13 @@ class WeChatRuntime:
             content = str(msg.get("content", "") or "")
             msg_type = msg.get("type")
             sender_username = str(msg.get("sender_username", "") or "")
+            my_wxid = str(getattr(self.db, "wxid", "") or "")
             # 每条被 listener 读到的消息都打日志：收不到消息时能确认
             # 是「桥接没读到」还是「读到后被过滤」。
             log("info", f"listener 读到消息：会话={username} 发送者={sender_username or '?'} 类型={msg_type or '?'} 内容={content[:40]}")
 
             # 跳过自己发出的消息（sender_username 是本机账号的 wxid），避免
             # 把自己发的话当成对方消息再回复一次。
-            my_wxid = str(getattr(self.db, "wxid", "") or "")
             if my_wxid and sender_username and sender_username == my_wxid:
                 # 自己发的消息：正常跳过，但打日志避免「收不到消息」的困惑。
                 log("info", f"跳过自己发的消息（{username}）：{content[:40]}；如需桥接响应自己发的消息，请用另一个账号发给大号测试")
@@ -492,6 +520,21 @@ class WeChatRuntime:
                 except Exception as exc:  # noqa: BLE001
                     log("warn", f"媒体占位符处理异常：{exc}")
 
+            # 引用回复：先取出被引用的对象（是否引用机器人自己的消息）+ 原话。
+            quoted_by = ""
+            quoted_text = ""
+            is_quote_bot = False
+            if msg_type in ("文件/链接/卡片",) and content:
+                try:
+                    from link import parse_quote_ref
+                    ref = parse_quote_ref(content, my_wxid)
+                    if ref:
+                        quoted_by = ref.get("quotedBy", "")
+                        quoted_text = ref.get("quotedText", "")
+                        is_quote_bot = bool(ref.get("isSelf"))
+                except Exception as exc:  # noqa: BLE001
+                    log("debug", f"引用解析异常：{exc}")
+
             # 链接/卡片/小程序/群邀请/引用（类型 49 appmsg XML）→ 解析成可读文本。
             if msg_type in ("文件/链接/卡片",) and content:
                 try:
@@ -525,6 +568,9 @@ class WeChatRuntime:
                 localId=msg.get("local_id"),
                 createTime=msg.get("create_time"),
                 images=images,
+                quotedBy=quoted_by,
+                quotedText=quoted_text,
+                isQuoteBot=is_quote_bot,
             )
         except Exception as exc:  # noqa: BLE001
             log("error", f"处理消息回调异常：{exc}")

@@ -76,6 +76,8 @@ export interface Config {
   pollInterval: number;
   botName: string;
   account: string;
+  /** 主人私聊对端 wxid（会话页指定）。 */
+  ownerPeerId?: string;
   model: { provider: string; model: string };
   /** 媒体消息处理。 */
   media?: { sendImages: boolean };
@@ -120,6 +122,16 @@ export interface Config {
     triggerWords: string[];
     topicContinuation: boolean;
     batchMaxWaitMs: number;
+    /** 群聊插话概率 0-100（默认 0=关） */
+    probability?: number;
+    cooldownSec?: number;
+    maxPerMinute?: number;
+    followUpMinutes?: number;
+    antiInterrupt?: boolean;
+    silenceMinutes?: number;
+    coldStart?: GroupColdStartConfig;
+    /** 按群覆盖：key 为群 wxid */
+    perGroup?: Record<string, GroupRuleConfig>;
   };
   humanize: {
     splitLongReply: boolean;
@@ -231,6 +243,35 @@ export interface WorkspaceInfo {
   custom: string;
   effective: string;
   default: string;
+}
+
+export interface GroupColdStartConfig {
+  enabled: boolean;
+  idleMinutes: number;
+  window: string;
+  minGapMinutes: number;
+  maxPerDay: number;
+}
+
+export interface GroupMemberOverrideConfig {
+  mode: "follow" | "always" | "at_only" | "never";
+  /** 单独覆盖本群插话概率 0-100；不填跟随本群 */
+  probability?: number;
+}
+
+/** 单个群的覆盖规则（缺省字段跟随全局 group 配置）。 */
+export interface GroupRuleConfig {
+  enabled?: boolean;
+  probability?: number;
+  cooldownSec?: number;
+  maxPerMinute?: number;
+  followUpMinutes?: number;
+  antiInterrupt?: boolean;
+  silenceMinutes?: number;
+  topicContinuation?: boolean;
+  coldStart?: Partial<GroupColdStartConfig>;
+  /** 成员级覆盖：key 为成员 wxid */
+  members?: Record<string, GroupMemberOverrideConfig>;
 }
 
 export interface SessionBinding {
@@ -378,6 +419,14 @@ export class Api {
   }
   listSessions(): Promise<SessionBinding[]> {
     return this.call("sessions.list");
+  }
+  /** 读取群成员名单（成员级回复规则用；桥接需运行）。 */
+  groupMembers(peer: string): Promise<{ peer: string; members: Array<{ username: string; name: string }> }> {
+    return this.call("group.members", { peer });
+  }
+  /** 指定 / 取消主人私聊（peer 传空串 = 取消）。 */
+  setOwner(peer: string): Promise<{ ownerPeerId: string; config: Config }> {
+    return this.call("owner.set", { peer });
   }
   unbindSession(peer: string): Promise<SessionBinding[]> {
     return this.call("sessions.unbind", { peer });

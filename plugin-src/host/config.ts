@@ -20,6 +20,50 @@ export interface PrivateChatConfig {
   timestamp: boolean;
 }
 
+export type MemberReplyMode = "follow" | "always" | "at_only" | "never";
+
+/** 成员级覆盖（群内某位成员单独设置回复方式）。 */
+export interface GroupMemberOverride {
+  /** 跟随本群 / 普通发言必回 / 仅被 @ 或引用时回复 / 不回复此成员 */
+  mode: MemberReplyMode;
+  /** 单独覆盖本群插话概率（0-100）；不填 = 跟随本群 */
+  probability?: number;
+}
+
+/** 冷场开话题：群里安静一段时间后，让模型按人设自然地开个话题。 */
+export interface GroupColdStartConfig {
+  enabled: boolean;
+  /** 群里安静多少分钟后才尝试开话题 */
+  idleMinutes: number;
+  /** 允许的时间段（如 "09:00-23:00"），空 = 全天 */
+  window: string;
+  /** 两次冷场开话题的最小间隔（分钟） */
+  minGapMinutes: number;
+  /** 每群每日上限 */
+  maxPerDay: number;
+}
+
+/** 单个群的覆盖规则（config.group.perGroup[群 wxid]），缺省字段跟随全局 group 配置。 */
+export interface GroupRule {
+  enabled?: boolean;
+  /** 插话概率（0-100）：符合条件（非点名/非追问）时按概率接话 */
+  probability?: number;
+  /** 两次插话的最小间隔（秒） */
+  cooldownSec?: number;
+  /** 单群每分钟回复上限（含点名），0 = 不限 */
+  maxPerMinute?: number;
+  /** 被点名后同一人可继续追问的窗口（分钟），0 = 关闭 */
+  followUpMinutes?: number;
+  /** 防抢答：别人正在对话时不抢话（点名/引用不受影响） */
+  antiInterrupt?: boolean;
+  /** 静默指令时长（分钟），0 = 关闭；仅主人可触发，主人 @/引用可提前解除 */
+  silenceMinutes?: number;
+  topicContinuation?: boolean;
+  coldStart?: Partial<GroupColdStartConfig>;
+  /** 成员级覆盖：key 为成员 wxid */
+  members?: Record<string, GroupMemberOverride>;
+}
+
 export interface GroupChatConfig {
   enabled: boolean;
   /** 群聊必须 @ 或点名机器人才回复。 */
@@ -30,6 +74,22 @@ export interface GroupChatConfig {
   topicContinuation: boolean;
   /** 群聊合并窗口：从首条消息算起的最大等待（毫秒），不被续句重置。 */
   batchMaxWaitMs: number;
+  /** 插话概率（0-100，默认 0 = 关闭） */
+  probability: number;
+  /** 两次插话的最小间隔（秒） */
+  cooldownSec: number;
+  /** 单群每分钟回复上限（含点名），0 = 不限 */
+  maxPerMinute: number;
+  /** 被点名后同一人可继续追问的窗口（分钟），0 = 关闭 */
+  followUpMinutes: number;
+  /** 防抢答：别人正在对话时不抢话（仅作用于概率插话，点名/引用不受影响） */
+  antiInterrupt: boolean;
+  /** 静默指令时长（分钟），0 = 关闭；仅主人可触发，主人 @/引用可提前解除 */
+  silenceMinutes: number;
+  /** 冷场开话题（逐群开启，默认关） */
+  coldStart: GroupColdStartConfig;
+  /** 按群覆盖：key 为群 wxid */
+  perGroup: Record<string, GroupRule>;
 }
 
 export interface HumanizeConfig {
@@ -172,6 +232,8 @@ export interface WechatConnecterConfig {
   botName: string;
   /** 固定使用的微信账号（账号目录名，如 wxid_xxx）；空 = 自动探测。双开时用于守卫。 */
   account: string;
+  /** 主人私聊对端 wxid（会话页指定）：静默指令与后续文件回传只认主人。 */
+  ownerPeerId: string;
   /** 模型路由：空 = 跟随默认模型。 */
   model: ModelConfig;
   /** 媒体消息（图片等）处理。 */
@@ -233,6 +295,7 @@ export function defaultConfig(): WechatConnecterConfig {
     pollInterval: 0.5,
     botName: "",
     account: "",
+    ownerPeerId: "",
     model: { provider: "", model: "" },
     media: { sendImages: true },
     agentPreset: "",
@@ -264,6 +327,14 @@ export function defaultConfig(): WechatConnecterConfig {
       triggerWords: [],
       topicContinuation: false,
       batchMaxWaitMs: 5000,
+      probability: 0,
+      cooldownSec: 120,
+      maxPerMinute: 0,
+      followUpMinutes: 0,
+      antiInterrupt: true,
+      silenceMinutes: 0,
+      coldStart: { enabled: false, idleMinutes: 60, window: "09:00-23:00", minGapMinutes: 120, maxPerDay: 2 },
+      perGroup: {},
     },
     humanize: {
       splitLongReply: true,
@@ -302,7 +373,7 @@ export function normalizeConfig(input: unknown): WechatConnecterConfig {
     model: { ...base.model, ...(isObj(u.model) ? u.model : {}) },
     media: { ...base.media, ...(isObj(u.media) ? u.media : {}) },
     private: { ...base.private, ...(isObj(u.private) ? u.private : {}) },
-    group: { ...base.group, ...(isObj(u.group) ? u.group : {}) },
+    group: normalizeGroupConfig(base.group, u.group),
     humanize: { ...base.humanize, ...(isObj(u.humanize) ? u.humanize : {}) },
     voice: { ...base.voice, ...(isObj(u.voice) ? u.voice : {}) },
     memory: { ...base.memory, ...(isObj(u.memory) ? u.memory : {}) },
@@ -324,6 +395,8 @@ export function normalizeConfig(input: unknown): WechatConnecterConfig {
     const legacyGlobal = rawMem.globalEnabled === true && rawMem.conversationEnabled === false;
     merged.memory.scopeMode = legacyGlobal ? "global" : "conversation";
   }
+  // ownerPeerId 只接受字符串（空 = 未指定主人）。
+  merged.ownerPeerId = typeof u.ownerPeerId === "string" ? u.ownerPeerId.trim() : "";
   // Coerce enums to valid values.
   if (merged.sendMode !== "front" && merged.sendMode !== "bg" && merged.sendMode !== "auto") {
     merged.sendMode = "auto";
@@ -336,6 +409,37 @@ export function normalizeConfig(input: unknown): WechatConnecterConfig {
 
 function isObj(v: unknown): v is Record<string, unknown> {
   return v != null && typeof v === "object" && !Array.isArray(v);
+}
+
+function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+/**
+ * 群聊配置归一化：新字段逐项做默认值 + 范围钳制，perGroup / coldStart 做深合并，
+ * 保证老 config.json 不写新字段时行为与旧版完全一致（群规则相关开关默认关闭）。
+ */
+function normalizeGroupConfig(base: GroupChatConfig, raw: unknown): GroupChatConfig {
+  const g = isObj(raw) ? raw : {};
+  const merged = { ...base, ...(g as Partial<GroupChatConfig>) } as GroupChatConfig;
+  const cs = isObj(g.coldStart) ? (g.coldStart as Partial<GroupColdStartConfig>) : {};
+  merged.perGroup = isObj(g.perGroup) ? (g.perGroup as Record<string, GroupRule>) : {};
+  merged.probability = clampNumber(merged.probability, 0, 100, base.probability);
+  merged.cooldownSec = clampNumber(merged.cooldownSec, 0, 86400, base.cooldownSec);
+  merged.maxPerMinute = clampNumber(merged.maxPerMinute, 0, 600, base.maxPerMinute);
+  merged.followUpMinutes = clampNumber(merged.followUpMinutes, 0, 1440, base.followUpMinutes);
+  merged.antiInterrupt = Boolean(merged.antiInterrupt);
+  merged.silenceMinutes = clampNumber(merged.silenceMinutes, 0, 1440, base.silenceMinutes);
+  merged.coldStart = {
+    enabled: Boolean(cs.enabled ?? base.coldStart.enabled),
+    idleMinutes: clampNumber(cs.idleMinutes, 1, 1440, base.coldStart.idleMinutes),
+    window: typeof cs.window === "string" ? cs.window.trim() : base.coldStart.window,
+    minGapMinutes: clampNumber(cs.minGapMinutes, 1, 1440, base.coldStart.minGapMinutes),
+    maxPerDay: clampNumber(cs.maxPerDay, 0, 50, base.coldStart.maxPerDay),
+  };
+  return merged;
 }
 
 export interface ConfigStore {

@@ -37,6 +37,10 @@ export interface InboundMessage {
   prebuilt?: string;
   /** 图片源文件本地路径（桥接已解密落盘）；宿主侧读成 base64 再投给模型。 */
   images?: string[];
+  /** 引用回复：被引用消息的发送者昵称 / 原话 / 是否引用的是机器人自己的消息。 */
+  quotedBy?: string;
+  quotedText?: string;
+  isQuoteBot?: boolean;
 }
 
 export interface BridgeEvent {
@@ -280,6 +284,25 @@ export class BridgeProcess {
   /** 诊断监听器状态（会话/回调/水位/最新消息）。 */
   listenerDiag(): Promise<unknown> {
     return this.request({ type: "listener_diag" });
+  }
+
+  /** 查群成员名单（管理页做成员级回复规则用）；失败返回空数组。 */
+  async groupMembers(who: string): Promise<Array<{ username: string; name: string }>> {
+    const evt = (await this.request({ type: "group_members", who }, 15_000)) as any;
+    const list = Array.isArray(evt?.members) ? evt.members : [];
+    return list
+      .map((m: any) => ({ username: String(m?.username ?? ""), name: String(m?.name ?? m?.username ?? "") }))
+      .filter((m: { username: string }) => Boolean(m.username));
+  }
+
+  /** 本机账号自己的昵称（管理页「使用微信昵称」核对 botName 用）。 */
+  async selfInfo(): Promise<{ wxid: string; nickname: string; account: string }> {
+    const evt = (await this.request({ type: "self_info" }, 15_000)) as any;
+    return {
+      wxid: String(evt?.wxid ?? ""),
+      nickname: String(evt?.nickname ?? ""),
+      account: String(evt?.account ?? ""),
+    };
   }
 
   stop(): void {

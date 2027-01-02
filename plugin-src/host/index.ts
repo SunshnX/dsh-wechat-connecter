@@ -26,6 +26,7 @@ import { activePersonaText, PERSONA_SECTION_NAME, PERSONA_SECTION_ORDER, buildTu
 import { deleteMarkdown, listMarkdown, markdownSize, parseWorldbook, readMarkdown, safeName, writeMarkdown } from "./worldbook";
 import { countMemes, loadMemeBook } from "./memes";
 import { humanizeReply, shouldReply } from "./reply";
+import { coldStartDue, effectiveGroupRule, emptyGroupState, evaluateGroupReply, isNamedAtBot, isSilenceCommand, localDayKey, normalizeGroupState, type GroupReplyState } from "./group-rules";
 import { BridgeProcess, type InboundMessage, type LogLine } from "./bridge";
 import { checkDeps, installDeps, resolvePython, diagnosePywin32, repairPywin32, upgradeWechatauto, rollbackWechatauto, readUpgradeState, fetchLatestWechatautoVersion, cachedLatestWechatautoVersion, type DepsProgress } from "./deps";
 import { resolveDshCli, findReleaseAsset, findLatestRelease, compareVersions, type UpdateChannel, downloadTgz, installTgz, currentProfile, profileDir, repairDanglingTgzDeps } from "./updater";
@@ -50,6 +51,7 @@ const Config = z
     pollInterval: z.number().default(0.5),
     botName: z.string().default(""),
     account: z.string().default(""),
+    ownerPeerId: z.string().default(""),
     agentPreset: z.string().default(""),
     workspace: z.string().default(""),
     scheduledDelivery: z.boolean().default(true),
@@ -132,8 +134,38 @@ const Config = z
         triggerWords: z.array(z.string()).default([]),
         topicContinuation: z.boolean().default(false),
         batchMaxWaitMs: z.number().default(5000),
+        probability: z.number().default(0),
+        cooldownSec: z.number().default(120),
+        maxPerMinute: z.number().default(0),
+        followUpMinutes: z.number().default(0),
+        antiInterrupt: z.boolean().default(true),
+        silenceMinutes: z.number().default(0),
+        coldStart: z
+          .object({
+            enabled: z.boolean().default(false),
+            idleMinutes: z.number().default(60),
+            window: z.string().default("09:00-23:00"),
+            minGapMinutes: z.number().default(120),
+            maxPerDay: z.number().default(2),
+          })
+          .default({ enabled: false, idleMinutes: 60, window: "09:00-23:00", minGapMinutes: 120, maxPerDay: 2 }),
+        perGroup: z.dict(z.any()).default({}),
       })
-      .default({ enabled: true, requireAt: true, triggerWords: [], topicContinuation: false, batchMaxWaitMs: 5000 }),
+      .default({
+        enabled: true,
+        requireAt: true,
+        triggerWords: [],
+        topicContinuation: false,
+        batchMaxWaitMs: 5000,
+        probability: 0,
+        cooldownSec: 120,
+        maxPerMinute: 0,
+        followUpMinutes: 0,
+        antiInterrupt: true,
+        silenceMinutes: 0,
+        coldStart: { enabled: false, idleMinutes: 60, window: "09:00-23:00", minGapMinutes: 120, maxPerDay: 2 },
+        perGroup: {},
+      }),
     humanize: z
       .object({
         splitLongReply: z.boolean().default(true),
@@ -288,6 +320,48 @@ function apply(ctx: any, _config: unknown) {
     log(level, text);
   }
   const truncate = (text: string, max = 120) => (text.length > max ? `${text.slice(0, max)}…` : text);
+
+  // -- 群聊规则状态（静默 / 限频 / 追问 / 冷场）--------------------------------
+  const groupStates = new Map<string, GroupReplyState>();
+  const groupStateFile = join(dataDir, "group-state.json");
+  /** 本次插件进程启动后收到过消息的群（冷场开话题的前置条件，启动不立即触发）。 */
+  const groupSeenInbound = new Set<string>();
+  /** 群内最近发言者（防抢答用：别人刚在说话就别插嘴）。 */
+  const groupLastSpeaker = new Map<string, { id: string; ts: number }>();
+
+  function loadGroupStates(): void {
+    try {
+      if (!existsSync(groupStateFile)) return;
+      const raw = JSON.parse(readFileSync(groupStateFile, "utf8"));
+      if (raw && typeof raw === "object") {
+        for (const [peer, value] of Object.entries(raw)) {
+          groupStates.set(peer, normalizeGroupState(value));
+        }
+      }
+    } catch (error) {
+      logger.warn(`[${name}] 读取 group-state 失败: ${String(error)}`);
+    }
+  }
+
+  function saveGroupStates(): void {
+    try {
+      const obj: Record<string, GroupReplyState> = {};
+      for (const [peer, state] of groupStates) obj[peer] = state;
+      writeFileSync(groupStateFile, JSON.stringify(obj), "utf8");
+    } catch (error) {
+      logger.warn(`[${name}] 写入 group-state 失败: ${String(error)}`);
+    }
+  }
+
+  function groupStateOf(peer: string): GroupReplyState {
+    let state = groupStates.get(peer);
+    if (!state) {
+      state = emptyGroupState();
+      groupStates.set(peer, state);
+    }
+    return state;
+  }
+  loadGroupStates();
 
   // 朋友圈工具（模型自主决定读/点赞/评论）。
   const momentsDispose = installMomentsTools(ctx, {
@@ -997,6 +1071,127 @@ function apply(ctx: any, _config: unknown) {
     log("info", "主动关心未启用");
   }
 
+  // -- 冷场开话题（逐群开启）---------------------------------------------------
+  // 群里安静够久（且到了时间窗 / 没超每日上限）时，让模型按人设自然开个话题；
+  // 和 care 一样：时机由纯函数判定，内容由模型自主决定（可用「(跳过)」拒绝）。
+  let coldStartTimer: NodeJS.Timeout | null = null;
+  const coldStartLastReason = new Map<string, string>();
+
+  function hasColdStartEnabled(): boolean {
+    const g = store.config.group;
+    if (g?.coldStart?.enabled) return true;
+    return Object.values(g?.perGroup ?? {}).some((r) => Boolean(r?.coldStart?.enabled));
+  }
+
+  async function coldStartFire(peer: string) {
+    try {
+      const nowStamp = (() => {
+        const d = new Date();
+        const p = (n: number) => String(n).padStart(2, "0");
+        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+      })();
+      const binding = sessionMap.list().find((s) => s.peer === peer)?.binding;
+      const displayName = binding?.displayName ?? "";
+      const agent = await getOrCreateAgent(peer, "group", displayName);
+      const before = assistantCount(agent);
+      const idle = effectiveGroupRule(store.config, peer).coldStart.idleMinutes;
+      const prompt =
+        `[冷场开话题] 现在是 ${nowStamp}。这个群已经安静了大约 ${idle} 分钟。` +
+        `请按你的人设，像群里有人自然想起什么一样开个话题或说句话；也可以决定不发言（直接回复「(跳过)」即可）。` +
+        `只发简短自然的一两句，不要提「冷场」「开话题」「很久没说话」这类元话，也不要复述以前的聊天内容。`;
+      await peerScope.run(peer, async () => {
+        agent.followup({
+          id: randomUUID(),
+          role: "user",
+          content: [{ type: "text", text: prompt }],
+          source: { kind: "user" },
+        });
+        return withTimeout(agent.whenIdle(), 120_000);
+      }).catch(() => {
+        logger.warn(`[${name}] 冷场开话题 ${peer} 等待超时，跳过`);
+      });
+      let waited = 0;
+      while (assistantCount(agent) <= before && waited < 15_000) {
+        await sleep(300);
+        waited += 300;
+      }
+      if (assistantCount(agent) <= before) {
+        log("warn", `冷场开话题 ${peer}：模型没有产生新回复（等待 ${waited}ms）`);
+        return;
+      }
+      const replyText = extractLastAssistantText(agent);
+      if (!replyText) return;
+      if (isSkipReply(replyText)) {
+        log("info", `冷场开话题 ${peer}：模型选择跳过`);
+        return;
+      }
+      await sendBubbles(peer, replyText, "", "冷场开话题");
+    } catch (error) {
+      logger.warn(`[${name}] 冷场开话题异常 ${peer}: ${String(error)}`);
+    }
+  }
+
+  async function coldStartTick() {
+    try {
+      const now = Date.now();
+      const day = localDayKey(now);
+      const groups = sessionMap.list().filter((s) => s.binding?.peerType === "group" || s.peer.endsWith("@chatroom"));
+      for (const g of groups) {
+        const peer = g.peer;
+        const rule = effectiveGroupRule(store.config, peer);
+        const cs = rule.coldStart;
+        if (!cs?.enabled) continue;
+        const st = groupStateOf(peer);
+        if (st.coldStartDay !== day) {
+          st.coldStartDay = day;
+          st.coldStartCount = 0;
+          saveGroupStates();
+        }
+        const decision = coldStartDue({
+          enabled: Boolean(cs.enabled),
+          idleMinutes: cs.idleMinutes,
+          window: cs.window,
+          minGapMinutes: cs.minGapMinutes,
+          maxPerDay: cs.maxPerDay,
+          seenInbound: groupSeenInbound.has(peer),
+          lastInboundAt: st.lastInboundAt,
+          lastColdStartAt: st.coldStartLastAt,
+          countToday: st.coldStartCount,
+          now,
+        });
+        if (!decision.due) {
+          if (coldStartLastReason.get(peer) !== decision.reason) {
+            coldStartLastReason.set(peer, decision.reason);
+            if (decision.reason !== "not-seen-inbound") {
+              log("debug", `冷场开话题未触发（${peer}）：${decision.reason}`);
+            }
+          }
+          continue;
+        }
+        if (inFlightPeers.has(peer)) continue;
+        coldStartLastReason.delete(peer);
+        st.coldStartLastAt = now;
+        st.coldStartCount += 1;
+        st.coldStartDay = day;
+        saveGroupStates();
+        log("info", `冷场开话题触发 ${peer}：群已安静约 ${Math.round((now - st.lastInboundAt) / 60_000)} 分钟`);
+        await coldStartFire(peer);
+      }
+    } catch (error) {
+      logger.warn(`[${name}] 冷场检查异常: ${String(error)}`);
+    }
+  }
+
+  /** 按当前配置重新调度冷场检查（每分钟一次；没有任何群开启时不占定时器）。 */
+  function scheduleColdStart() {
+    if (coldStartTimer) clearInterval(coldStartTimer);
+    coldStartTimer = null;
+    if (!hasColdStartEnabled()) return;
+    coldStartTimer = setInterval(() => { void coldStartTick(); }, 60_000);
+  }
+
+  scheduleColdStart();
+
   // -- 朋友圈自动循环 --------------------------------------------------------
   // 总开关开启时，按 readIntervalMin 定时读朋友圈，
   // autoRead 把新动态喂给模型自主决定要不要评论。
@@ -1416,17 +1611,85 @@ function apply(ctx: any, _config: unknown) {
       : `私聊 ${peer}`;
     log("info", `收到 ${fromLabel}：${truncate(msg.content)}`);
 
-    const meta = {
-      peerType,
-      content: msg.content ?? "",
-      isAt: Boolean(msg.isAt),
-      botName: store.config.botName,
-      botParticipatedRecently:
-        (lastReplied.get(peer) ?? 0) > Date.now() - 10 * 60 * 1000,
-    };
-    if (!shouldReply(store.config, meta)) {
-      log("debug", `收到 ${peer} 的消息，但未满足回复规则（私聊开关/提及规则），已忽略`);
-      return;
+    const cfg = store.config;
+    const isOwner = Boolean(cfg.ownerPeerId)
+      && (peerType === "group" ? msg.senderId === cfg.ownerPeerId : peer === cfg.ownerPeerId);
+
+    if (peerType === "group") {
+      const now = Date.now();
+      const rule = effectiveGroupRule(cfg, peer);
+      const state = groupStateOf(peer);
+      groupSeenInbound.add(peer);
+      state.lastInboundAt = now;
+      const senderId = msg.senderId || msg.senderName || "";
+      const named = isNamedAtBot({
+        isAt: Boolean(msg.isAt),
+        content: msg.content ?? "",
+        botName: cfg.botName,
+        isQuoteBot: Boolean(msg.isQuoteBot),
+        triggerWords: rule.triggerWords,
+      });
+
+      // 静默指令：只有主人能触发，且需要 @/点名机器人（避免群友闲聊里的「闭嘴」误伤）。
+      if (isOwner && rule.silenceMinutes > 0 && named && isSilenceCommand(msg.content ?? "", cfg.botName)) {
+        state.silencedUntil = now + rule.silenceMinutes * 60_000;
+        saveGroupStates();
+        log("info", `已静默群 ${peer} ${rule.silenceMinutes} 分钟（主人指令）`);
+        return;
+      }
+      // 主人 @ / 引用机器人 → 提前解除静默并继续正常判定。
+      if (isOwner && named && state.silencedUntil > now) {
+        state.silencedUntil = 0;
+        saveGroupStates();
+        log("info", `主人唤回，解除群 ${peer} 的静默`);
+      }
+
+      const lastSp = groupLastSpeaker.get(peer);
+      const othersTalking = Boolean(lastSp && lastSp.id && senderId && lastSp.id !== senderId && now - lastSp.ts <= 2 * 60_000);
+      if (senderId) groupLastSpeaker.set(peer, { id: senderId, ts: now });
+      const messageId = msg.localId !== undefined && msg.localId !== null && String(msg.localId) !== ""
+        ? String(msg.localId)
+        : `${msg.createTime ?? now}:${msg.content ?? ""}`;
+      const decision = evaluateGroupReply(rule, {
+        peerId: peer,
+        senderId,
+        content: msg.content ?? "",
+        isAt: Boolean(msg.isAt),
+        botName: cfg.botName,
+        isQuoteBot: Boolean(msg.isQuoteBot),
+        isOwner,
+        messageId,
+        now,
+        othersTalking,
+        botParticipatedRecently: (lastReplied.get(peer) ?? 0) > now - 10 * 60 * 1000,
+      }, state);
+      if (!decision.reply) {
+        saveGroupStates();
+        log("debug", `群聊 ${peer} 未回复（${decision.reason}）`);
+        return;
+      }
+      // 记录本轮回复，供限流 / 冷却 / 追问窗口使用。
+      state.lastReplyAt = now;
+      state.recentReplyTs = [...state.recentReplyTs.filter((t) => t > now - 60_000), now];
+      if (senderId) {
+        state.lastBotRepliedTo = senderId;
+        state.lastBotReplyAt = now;
+      }
+      lastReplied.set(peer, now);
+      saveGroupStates();
+      log("debug", `群聊 ${peer} 命中回复规则（${decision.reason}）`);
+    } else {
+      const meta = {
+        peerType,
+        content: msg.content ?? "",
+        isAt: Boolean(msg.isAt),
+        botName: cfg.botName,
+        botParticipatedRecently: (lastReplied.get(peer) ?? 0) > Date.now() - 10 * 60 * 1000,
+      };
+      if (!shouldReply(cfg, meta)) {
+        log("debug", `收到 ${peer} 的消息，但未满足回复规则（私聊开关/提及规则），已忽略`);
+        return;
+      }
     }
 
     // 攒入合并缓冲。私聊一律走安静窗口（语音/图片/链接也合并，等对方说完再回）；
@@ -2129,6 +2392,8 @@ function apply(ctx: any, _config: unknown) {
           if ("moments" in patch) scheduleMoments();
           // 主动关心配置变更 → 按新的轮询间隔/开关重新调度定时器。
           if ("care" in patch) scheduleCare();
+          // 群聊配置变更 → 重新调度冷场开话题检查。
+          if ("group" in patch) scheduleColdStart();
           return { ok: true, value: sanitizeConfig(next) };
         }
         case "workspace.info": {
@@ -2306,6 +2571,29 @@ function apply(ctx: any, _config: unknown) {
         }
         case "sessions.list": {
           return { ok: true, value: sessionMap.list() };
+        }
+        case "owner.set": {
+          // 指定 / 取消主人私聊（静默指令与后续文件回传只认主人）。
+          const rawPeer = String(payload?.peer ?? "").trim();
+          if (rawPeer) {
+            const binding = sessionMap.get(rawPeer);
+            if (!binding) return fail("no-binding", "请先选择已绑定的私聊对端作为主人。");
+            if (binding.peerType !== "contact") return fail("not-contact", "主人只能指定私聊对端（不能是群聊）。");
+            store.patch({ ownerPeerId: rawPeer } as any);
+            log("info", `已指定主人私聊：${rawPeer}`);
+          } else {
+            store.patch({ ownerPeerId: "" } as any);
+            log("info", "已取消主人指定");
+          }
+          return { ok: true, value: { ownerPeerId: store.config.ownerPeerId, config: sanitizeConfig(store.config) } };
+        }
+        case "group.members": {
+          // 读取群成员名单（成员级回复规则 UI 用；桥接没跑时返回失败）。
+          const peer = String(payload?.peer ?? "").trim();
+          if (!peer) return fail("bad-request", "缺少群 peer。");
+          if (bridge.status !== "running") return fail("not-running", "桥接未运行，无法读取群成员。");
+          const members = await bridge.groupMembers(peer);
+          return { ok: true, value: { peer, members } };
         }
         case "sessions.unbind": {
           const peer = String(payload?.peer ?? "");
@@ -2580,6 +2868,7 @@ function apply(ctx: any, _config: unknown) {
     return () => {
       if (careTimer) clearInterval(careTimer);
       if (momentsTimer) clearInterval(momentsTimer);
+      if (coldStartTimer) clearInterval(coldStartTimer);
       bridge.stop();
       void rpcDispose?.();
       for (const handle of handles.values()) {

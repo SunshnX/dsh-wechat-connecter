@@ -108,6 +108,42 @@ def parse_appmsg(content: str) -> str | None:
     return None
 
 
+def parse_quote_ref(content: str, my_wxid: str = "") -> dict | None:
+    """解析引用回复的 refermsg 结构。
+
+    返回 {quotedBy, quotedText, quotedFrom, isSelf}；不是引用消息或解析失败返回 None。
+    isSelf 表示被引用的是机器人自己（本机账号 wxid）发过的消息——宿主据此判断
+    「引用机器人消息」触发和主人叫回静默。
+    """
+    raw = str(content or "")
+    if "<refermsg>" not in raw:
+        return None
+    m = re.search(r"<refermsg>(.*?)</refermsg>", raw, re.S)
+    if not m:
+        return None
+    block = m.group(1)
+
+    def pick(tag: str) -> str:
+        mm = re.search(rf"<{tag}>(.*?)</{tag}>", block, re.S)
+        return _strip_cdata(mm.group(1)) if mm else ""
+
+    quoted_by = pick("displayname")
+    quoted_from = pick("fromusr").strip()
+    quoted_text = pick("content")
+    # 被引用的内容本身可能是 XML（图片/卡片/语音），剥成一行可读纯文本。
+    if "<" in quoted_text and ">" in quoted_text:
+        quoted_text = re.sub(r"<[^>]+>", " ", quoted_text)
+        quoted_text = html.unescape(quoted_text)
+    quoted_text = re.sub(r"\s+", " ", quoted_text).strip()[:300]
+    is_self = bool(my_wxid and quoted_from and quoted_from == my_wxid)
+    return {
+        "quotedBy": quoted_by,
+        "quotedText": quoted_text,
+        "quotedFrom": quoted_from,
+        "isSelf": is_self,
+    }
+
+
 def detect_media_placeholder(content: str, msg_type: str | None = None) -> str | None:
     """媒体消息（图片/视频/表情）→ 可读占位符；非媒体返回 None。
 

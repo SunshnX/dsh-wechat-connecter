@@ -1,7 +1,7 @@
 // Browser half — combined management page (bridge + persona + model).
 
 import * as React from "react";
-import { Api, type Config, type LogLine, type ModelListResult, type SessionBinding, type WorkspaceInfo, type GraphNode, type GraphEdge, type LoreList, type MomentPreview, type UpdateChannel } from "./api";
+import { Api, type Config, type LogLine, type ModelListResult, type SessionBinding, type WorkspaceInfo, type GraphNode, type GraphEdge, type LoreList, type MomentPreview, type UpdateChannel, type GroupColdStartConfig, type GroupRuleConfig, type GroupMemberOverrideConfig } from "./api";
 import { MemoryGraph3D } from "./graph3d";
 
 const h = React.createElement;
@@ -265,6 +265,12 @@ export function WechatPanel(props: { api: Api }) {
   const [voiceNotice, setVoiceNotice] = React.useState<string | null>(null);
   // API Key 输入框的本地缓冲：服务端不回传明文，只有用户新输入时才发出去。
   const [voiceKeyInput, setVoiceKeyInput] = React.useState("");
+  // 群聊规则（按群/按成员覆盖、静默、冷场开话题）
+  const [groupEditPeer, setGroupEditPeer] = React.useState("");
+  const [groupMembers, setGroupMembers] = React.useState<Array<{ username: string; name: string }>>([]);
+  const [groupMembersLoading, setGroupMembersLoading] = React.useState(false);
+  const [groupMembersError, setGroupMembersError] = React.useState("");
+  const [groupNotice, setGroupNotice] = React.useState<{ kind: "error" | "success"; text: string } | null>(null);
   // Agent 预设列表（DSH 0.3+；切到人设页时拉一次）
   const [presetInfo, setPresetInfo] = React.useState<{
     available: boolean;
@@ -415,6 +421,323 @@ export function WechatPanel(props: { api: Api }) {
 
   const patch = (p: Partial<Config>, voiceApiKey?: string | null) =>
     voiceApiKey === undefined ? api.setConfig(p).then(setConfig) : api.setConfig(p, voiceApiKey).then(setConfig);
+
+  // -- 群聊规则（v0.5.7）：全局默认 + 按群 / 按成员覆盖 ------------------------
+  const gcfg = config.group;
+  const gDefaults: GroupColdStartConfig = {
+    enabled: false,
+    idleMinutes: 60,
+    window: "09:00-23:00",
+    minGapMinutes: 120,
+    maxPerDay: 2,
+    ...(gcfg.coldStart ?? {}),
+  };
+  const gPerGroup: Record<string, GroupRuleConfig> = gcfg.perGroup ?? {};
+  const groupPeers = sessions.filter((s) => s.binding.peerType === "group" || s.peer.endsWith("@chatroom"));
+  const saveGroupPatch = (p: Record<string, any>, okText?: string) => {
+    setGroupNotice(null);
+    return patch({ group: { ...config.group, ...p } } as any)
+      .then(() => { if (okText) setGroupNotice({ kind: "success", text: okText }); })
+      .catch((e: any) => setGroupNotice({ kind: "error", text: String(e?.message ?? e) }));
+  };
+  const setGroupDefaults = (p: Record<string, any>) => { void saveGroupPatch(p); };
+  const saveGroupRule = (peer: string, rule: GroupRuleConfig) =>
+    saveGroupPatch({ perGroup: { ...gPerGroup, [peer]: rule } }, "已保存该群设置");
+  const clearGroupRule = (peer: string) => {
+    if (!window.confirm("清除该群的单独设置？清除后该群跟随全局群聊设置。")) return;
+    const next = { ...gPerGroup };
+    delete next[peer];
+    saveGroupPatch({ perGroup: next }, "已清除该群单独设置");
+  };
+  const loadGroupMembers = (peer: string) => {
+    setGroupMembers([]);
+    setGroupMembersError("");
+    setGroupMembersLoading(true);
+    api.groupMembers(peer)
+      .then((r) => setGroupMembers(r.members ?? []))
+      .catch((e) => setGroupMembersError(String(e?.message ?? e)))
+      .finally(() => setGroupMembersLoading(false));
+  };
+  const toggleGroupEditor = (peer: string) => {
+    if (groupEditPeer === peer) { setGroupEditPeer(""); return; }
+    setGroupEditPeer(peer);
+    loadGroupMembers(peer);
+  };
+  const setMemberOverride = (peer: string, wxid: string, next: GroupMemberOverrideConfig | null) => {
+    const rule = { ...(gPerGroup[peer] ?? {}) };
+    const members = { ...(rule.members ?? {}) };
+    if (next === null || (next.mode === "follow" && next.probability === undefined)) {
+      delete members[wxid];
+    } else {
+      members[wxid] = next;
+    }
+    void saveGroupRule(peer, { ...rule, members });
+  };
+  const setOwnerPeer = (peer: string) => {
+    setGroupNotice(null);
+    api.setOwner(peer)
+      .then((r) => {
+        if (r?.config) setConfig(r.config);
+        setGroupNotice({ kind: "success", text: r.ownerPeerId ? `已设为主人：${r.ownerPeerId}` : "已取消主人" });
+        void refreshStatus();
+      })
+      .catch((e) => setGroupNotice({ kind: "error", text: String(e?.message ?? e) }));
+  };
+
+  const numInput = (
+    value: number | undefined,
+    placeholder: string,
+    min: number,
+    max: number,
+    onValue: (v: number | undefined) => void,
+  ) =>
+    h("input", {
+      className: "wc-input",
+      type: "number",
+      min,
+      max,
+      placeholder,
+      value: value ?? "",
+      onChange: (e: any) => {
+        const raw = e.target.value;
+        if (raw === "") return onValue(undefined);
+        onValue(Math.min(max, Math.max(min, Number(raw) || 0)));
+      },
+    });
+
+  const renderGroupEditor = (peer: string, rule: GroupRuleConfig) => {
+    const cs: GroupColdStartConfig = { ...gDefaults, ...(rule.coldStart ?? {}) };
+    const ruleMembers = rule.members ?? {};
+    const merged: Array<{ username: string; name: string; known: boolean }> = [];
+    const seen = new Set<string>();
+    for (const m of groupMembers) {
+      if (!m.username || seen.has(m.username)) continue;
+      seen.add(m.username);
+      merged.push({ username: m.username, name: m.name || m.username, known: true });
+    }
+    for (const wxid of Object.keys(ruleMembers)) {
+      if (seen.has(wxid)) continue;
+      seen.add(wxid);
+      merged.push({ username: wxid, name: wxid, known: false });
+    }
+    return h(
+      "div",
+      { className: "wc-section", style: { marginTop: "8px" } },
+      h(
+        "div",
+        { className: "wc-row" },
+        h("div", { className: "wc-field" },
+          h("span", { className: "wc-label" }, "本群插话概率（0-100，留空跟随全局）"),
+          numInput(rule.probability, String(gcfg.probability ?? 0), 0, 100, (v) => saveGroupRule(peer, { ...rule, probability: v })),
+        ),
+        h("div", { className: "wc-field" },
+          h("span", { className: "wc-label" }, "本群冷却（秒）"),
+          numInput(rule.cooldownSec, String(gcfg.cooldownSec ?? 120), 0, 86400, (v) => saveGroupRule(peer, { ...rule, cooldownSec: v })),
+        ),
+        h("div", { className: "wc-field" },
+          h("span", { className: "wc-label" }, "每分钟上限（0=不限）"),
+          numInput(rule.maxPerMinute, String(gcfg.maxPerMinute ?? 0), 0, 600, (v) => saveGroupRule(peer, { ...rule, maxPerMinute: v })),
+        ),
+        h("div", { className: "wc-field" },
+          h("span", { className: "wc-label" }, "追问窗口（分钟）"),
+          numInput(rule.followUpMinutes, String(gcfg.followUpMinutes ?? 0), 0, 1440, (v) => saveGroupRule(peer, { ...rule, followUpMinutes: v })),
+        ),
+        h("div", { className: "wc-field" },
+          h("span", { className: "wc-label" }, "静默时长（分钟，0=关）"),
+          numInput(rule.silenceMinutes, String(gcfg.silenceMinutes ?? 0), 0, 1440, (v) => saveGroupRule(peer, { ...rule, silenceMinutes: v })),
+        ),
+      ),
+      h(SettingRow, {
+        title: "本群防抢答",
+        desc: "别人正在对话时不随机插话（点名/引用不受影响）",
+        checked: rule.antiInterrupt ?? gcfg.antiInterrupt ?? true,
+        onChange: (v) => saveGroupRule(peer, { ...rule, antiInterrupt: v }),
+      }),
+      h(SettingRow, {
+        title: "本群冷场开话题",
+        desc: "该群安静够久后让模型按人设自然开个话题（需在此单独开启）",
+        checked: Boolean(rule.coldStart?.enabled),
+        onChange: (v) => saveGroupRule(peer, { ...rule, coldStart: { ...(rule.coldStart ?? {}), enabled: v } }),
+      }),
+      rule.coldStart?.enabled
+        ? h(
+            "div",
+            { className: "wc-row" },
+            h("div", { className: "wc-field" },
+              h("span", { className: "wc-label" }, "安静多久后（分钟）"),
+              numInput(rule.coldStart?.idleMinutes, String(gDefaults.idleMinutes), 1, 1440, (v) => saveGroupRule(peer, { ...rule, coldStart: { ...(rule.coldStart ?? {}), idleMinutes: v } })),
+            ),
+            h("div", { className: "wc-field" },
+              h("span", { className: "wc-label" }, "时间窗"),
+              h("input", {
+                className: "wc-input", type: "text", placeholder: gDefaults.window,
+                value: rule.coldStart?.window ?? "", spellCheck: false,
+                onChange: (e: any) => saveGroupRule(peer, { ...rule, coldStart: { ...(rule.coldStart ?? {}), window: e.target.value } }),
+              }),
+            ),
+            h("div", { className: "wc-field" },
+              h("span", { className: "wc-label" }, "最小间隔（分钟）"),
+              numInput(rule.coldStart?.minGapMinutes, String(gDefaults.minGapMinutes), 1, 1440, (v) => saveGroupRule(peer, { ...rule, coldStart: { ...(rule.coldStart ?? {}), minGapMinutes: v } })),
+            ),
+            h("div", { className: "wc-field" },
+              h("span", { className: "wc-label" }, "每日上限"),
+              numInput(rule.coldStart?.maxPerDay, String(gDefaults.maxPerDay), 0, 50, (v) => saveGroupRule(peer, { ...rule, coldStart: { ...(rule.coldStart ?? {}), maxPerDay: v } })),
+            ),
+          )
+        : null,
+      h("div", { className: "wc-label", style: { marginTop: "8px" } }, "成员级覆盖"),
+      groupMembersLoading
+        ? h("p", { className: "wc-hint" }, "正在读取群成员…")
+        : null,
+      groupMembersError
+        ? h("p", { className: "wc-error" }, `读取群成员失败：${groupMembersError}（可先用下方已有成员设置）`)
+        : null,
+      merged.length === 0
+        ? h("p", { className: "wc-hint" }, "暂无成员名单（桥接未运行或该群没有成员缓存）。")
+        : merged.map((m) => {
+            const mo = ruleMembers[m.username];
+            const mode = mo?.mode ?? "follow";
+            return h(
+              "div",
+              { className: "wc-row", key: m.username, style: { alignItems: "center" } },
+              h("span", { style: { minWidth: "120px" } }, m.name, h("span", { className: "wc-hint", style: { marginLeft: "6px" } }, m.username)),
+              h(
+                "select",
+                {
+                  className: "wc-select",
+                  value: mode,
+                  onChange: (e: any) => {
+                    const v = e.target.value as GroupMemberOverrideConfig["mode"];
+                    if (v === "follow" && mo?.probability === undefined) setMemberOverride(peer, m.username, null);
+                    else setMemberOverride(peer, m.username, { mode: v, ...(mo?.probability !== undefined ? { probability: mo.probability } : {}) });
+                  },
+                },
+                h("option", { value: "follow" }, "跟随本群"),
+                h("option", { value: "always" }, "普通发言必回"),
+                h("option", { value: "at_only" }, "仅被 @ / 引用时回复"),
+                h("option", { value: "never" }, "不回复此成员"),
+              ),
+              h(
+                "div",
+                { className: "wc-field", style: { width: "140px" } },
+                numInput(mo?.probability, "单独概率%", 0, 100, (v) => {
+                  if (v === undefined && mode === "follow") setMemberOverride(peer, m.username, null);
+                  else setMemberOverride(peer, m.username, { mode, ...(v !== undefined ? { probability: v } : {}) });
+                }),
+              ),
+            );
+          }),
+      h(
+        "div",
+        { className: "wc-actions" },
+        h("button", { className: "wc-btn wc-btn-danger", onClick: () => clearGroupRule(peer) }, "清除该群单独设置"),
+      ),
+    );
+  };
+
+  const groupRuleSection = h(
+    "div",
+    { className: "wc-section" },
+    h("div", { className: "wc-card-title" }, "群聊规则"),
+    h("p", { className: "wc-hint" }, "默认全部关闭，保持旧行为。按群的覆盖优先于全局；成员覆盖优先于本群。概率插话仅用于非点名/非追问的普通闲聊，点名与引用永远回复。"),
+    h(
+      "div",
+      { className: "wc-row" },
+      h("div", { className: "wc-field" },
+        h("span", { className: "wc-label" }, "插话概率（0-100）"),
+        numInput(gcfg.probability ?? 0, "0", 0, 100, (v) => setGroupDefaults({ probability: v ?? 0 })),
+      ),
+      h("div", { className: "wc-field" },
+        h("span", { className: "wc-label" }, "插话冷却（秒）"),
+        numInput(gcfg.cooldownSec ?? 120, "120", 0, 86400, (v) => setGroupDefaults({ cooldownSec: v ?? 120 })),
+      ),
+      h("div", { className: "wc-field" },
+        h("span", { className: "wc-label" }, "每分钟上限（0=不限）"),
+        numInput(gcfg.maxPerMinute ?? 0, "0", 0, 600, (v) => setGroupDefaults({ maxPerMinute: v ?? 0 })),
+      ),
+      h("div", { className: "wc-field" },
+        h("span", { className: "wc-label" }, "追问窗口（分钟）"),
+        numInput(gcfg.followUpMinutes ?? 0, "0", 0, 1440, (v) => setGroupDefaults({ followUpMinutes: v ?? 0 })),
+      ),
+    ),
+    h(SettingRow, {
+      title: "防抢答",
+      desc: "别人正在对话时不随机插话（点名/引用不受影响）",
+      checked: gcfg.antiInterrupt ?? true,
+      onChange: (v) => setGroupDefaults({ antiInterrupt: v }),
+    }),
+    h(SettingRow, {
+      title: "静默指令（仅主人可触发）",
+      desc: "开启后，主人在群里 @机器人 说「闭嘴 / 安静点」会静默一段时间；主人再 @ 或引用机器人可提前唤回",
+      checked: (gcfg.silenceMinutes ?? 0) > 0,
+      onChange: (v) => setGroupDefaults({ silenceMinutes: v ? 10 : 0 }),
+    }),
+    (gcfg.silenceMinutes ?? 0) > 0
+      ? h("div", { className: "wc-row" },
+          h("div", { className: "wc-field" },
+            h("span", { className: "wc-label" }, "静默时长（分钟）"),
+            numInput(gcfg.silenceMinutes ?? 10, "10", 0, 1440, (v) => setGroupDefaults({ silenceMinutes: v ?? 10 })),
+          ),
+        )
+      : null,
+    h(SettingRow, {
+      title: "冷场开话题（全局默认）",
+      desc: "群里安静够久后让模型按人设自然开个话题；建议按群单独开启",
+      checked: gDefaults.enabled,
+      onChange: (v) => setGroupDefaults({ coldStart: { ...gDefaults, enabled: v } }),
+    }),
+    gDefaults.enabled
+      ? h("div", { className: "wc-row" },
+          h("div", { className: "wc-field" },
+            h("span", { className: "wc-label" }, "安静多久后（分钟）"),
+            numInput(gDefaults.idleMinutes, "60", 1, 1440, (v) => setGroupDefaults({ coldStart: { ...gDefaults, idleMinutes: v ?? 60 } })),
+          ),
+          h("div", { className: "wc-field" },
+            h("span", { className: "wc-label" }, "时间窗"),
+            h("input", {
+              className: "wc-input", type: "text", placeholder: "09:00-23:00", spellCheck: false,
+              value: gDefaults.window,
+              onChange: (e: any) => setGroupDefaults({ coldStart: { ...gDefaults, window: e.target.value } }),
+            }),
+          ),
+          h("div", { className: "wc-field" },
+            h("span", { className: "wc-label" }, "最小间隔（分钟）"),
+            numInput(gDefaults.minGapMinutes, "120", 1, 1440, (v) => setGroupDefaults({ coldStart: { ...gDefaults, minGapMinutes: v ?? 120 } })),
+          ),
+          h("div", { className: "wc-field" },
+            h("span", { className: "wc-label" }, "每日上限"),
+            numInput(gDefaults.maxPerDay, "2", 0, 50, (v) => setGroupDefaults({ coldStart: { ...gDefaults, maxPerDay: v ?? 2 } })),
+          ),
+        )
+      : null,
+    h("div", { className: "wc-label", style: { marginTop: "10px" } }, `按群设置（${groupPeers.length}）`),
+    groupPeers.length === 0
+      ? h("p", { className: "wc-hint" }, "还没有群聊绑定到会话。收到群消息后会自动出现在这里。")
+      : groupPeers.map((s) => {
+          const rule = gPerGroup[s.peer] ?? {};
+          const opened = groupEditPeer === s.peer;
+          const overridden = Object.keys(rule).length > 0;
+          return h(
+            "div",
+            { key: s.peer, className: "wc-section", style: { marginBottom: "6px", padding: "8px" } },
+            h(
+              "div",
+              { className: "wc-row", style: { justifyContent: "space-between", alignItems: "center" } },
+              h("span", { className: "wc-session-peer" }, `${s.binding.displayName || s.peer}（${s.peer}）`),
+              h(
+                "span",
+                { style: { display: "inline-flex", gap: "6px", alignItems: "center" } },
+                overridden ? h("span", { className: "wc-badge" }, "已覆盖") : null,
+                h("button", { className: "wc-btn", onClick: () => toggleGroupEditor(s.peer) }, opened ? "收起" : "设置"),
+              ),
+            ),
+            opened ? renderGroupEditor(s.peer, rule) : null,
+          );
+        }),
+    groupNotice
+      ? h("p", { className: groupNotice.kind === "error" ? "wc-error" : "wc-success" }, groupNotice.text)
+      : null,
+  );
 
   const badge =
     status === "running"
@@ -826,6 +1149,7 @@ export function WechatPanel(props: { api: Api }) {
       h(SettingRow, { title: "私聊消息带时间戳", desc: "每条消息前加发送时间（如 [2026-12-07 22:56:47]），避免模型把不同时段的消息混为一时，导致回复时间错乱", checked: config.private.timestamp ?? true, onChange: (v) => patch({ private: { ...config.private, timestamp: v } } as any) }),
       h(SettingRow, { title: "群聊回复", checked: config.group.enabled, onChange: (v) => patch({ group: { ...config.group, enabled: v } } as any) }),
       h(SettingRow, { title: "群聊需 @ / 点名才回复", checked: config.group.requireAt, onChange: (v) => patch({ group: { ...config.group, requireAt: v } } as any) }),
+      groupRuleSection,
       h(SettingRow, { title: "长回复拆成多条短气泡", desc: "像真人发微信一样分段", checked: config.humanize.splitLongReply, onChange: (v) => patch({ humanize: { ...config.humanize, splitLongReply: v } } as any) }),
       h(SettingRow, { title: "仅去掉句尾句号", desc: "其他标点保留", checked: config.humanize.stripTrailingPunct, onChange: (v) => patch({ humanize: { ...config.humanize, stripTrailingPunct: v } } as any) }),
       h(SettingRow, { title: "反鹦鹉学舌去重", desc: "不重复对方原话", checked: config.humanize.dedupeRepeat, onChange: (v) => patch({ humanize: { ...config.humanize, dedupeRepeat: v } } as any) }),
@@ -1299,6 +1623,14 @@ export function WechatPanel(props: { api: Api }) {
                 { className: "wc-session-row", key: s.peer },
                 h("span", { className: "wc-session-peer" }, s.peer),
                 h("span", { className: "wc-session-id" }, s.binding.sessionId),
+                s.binding.peerType === "contact"
+                  ? (config.ownerPeerId === s.peer
+                      ? h(React.Fragment, null,
+                          h("span", { key: "owner", className: "wc-badge" }, "主人"),
+                          h("button", { key: "ownerbtn", className: "wc-btn", onClick: () => setOwnerPeer("") }, "取消主人"),
+                        )
+                      : h("button", { key: "ownerbtn", className: "wc-btn", title: "设为「主人」：静默指令与后续文件回传只认主人", onClick: () => setOwnerPeer(s.peer) }, "设为主人"))
+                  : null,
                 h("button", {
                   className: "wc-btn wc-btn-danger",
                   title: "清空后，下次该对端发消息会用全新会话，之前的聊天记忆不再保留",
@@ -1315,7 +1647,10 @@ export function WechatPanel(props: { api: Api }) {
             ),
           ),
       sessions.length > 0
-        ? h("p", { className: "wc-hint" }, "「清空记忆」会让该对端下次发消息时开启全新会话，此前上下文不再保留（正在回复时无法清空）。")
+        ? h("p", { className: "wc-hint" }, "「清空记忆」会让该对端下次发消息时开启全新会话，此前上下文不再保留（正在回复时无法清空）。私聊对端可「设为主人」：静默指令与后续文件回传只认主人。")
+        : null,
+      groupNotice
+        ? h("p", { className: groupNotice.kind === "error" ? "wc-error" : "wc-success" }, groupNotice.text)
         : null,
     ),
 
