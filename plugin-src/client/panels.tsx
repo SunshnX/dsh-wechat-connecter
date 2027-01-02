@@ -1,7 +1,7 @@
 // Browser half — combined management page (bridge + persona + model).
 
 import * as React from "react";
-import { Api, type Config, type LogLine, type ModelListResult, type SessionBinding, type WorkspaceInfo, type GraphNode, type GraphEdge, type LoreList, type MomentPreview, type UpdateChannel, type GroupColdStartConfig, type GroupRuleConfig, type GroupMemberOverrideConfig } from "./api";
+import { Api, type Config, type LogLine, type ModelListResult, type SessionBinding, type WorkspaceInfo, type GraphNode, type GraphEdge, type LoreList, type MomentPreview, type UpdateChannel, type GroupColdStartConfig, type GroupRuleConfig, type GroupMemberOverrideConfig, type SendTaskRecord, type SendTestResult, type DiagExportResult } from "./api";
 import { MemoryGraph3D } from "./graph3d";
 
 const h = React.createElement;
@@ -17,6 +17,19 @@ function mergeLogs(existing: LogLine[], incoming: LogLine[]): LogLine[] {
   for (const l of existing) bySeq.set(l.seq, l);
   for (const l of incoming) bySeq.set(l.seq, l);
   return [...bySeq.values()].sort((a, b) => a.seq - b.seq).slice(-500);
+}
+
+function sendReceiptLabel(state: string): string {
+  switch (state) {
+    case "confirmed": return "已确认";
+    case "sent": return "已发送";
+    case "unconfirmed": return "待核对";
+    case "failed": return "失败";
+    case "generating": return "生成中";
+    case "sending": return "发送中";
+    case "queued": return "排队中";
+    default: return state || "未知";
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -271,6 +284,15 @@ export function WechatPanel(props: { api: Api }) {
   const [groupMembersLoading, setGroupMembersLoading] = React.useState(false);
   const [groupMembersError, setGroupMembersError] = React.useState("");
   const [groupNotice, setGroupNotice] = React.useState<{ kind: "error" | "success"; text: string } | null>(null);
+  // 发送记录与诊断（v0.5.8）
+  const [sendTasks, setSendTasks] = React.useState<SendTaskRecord[]>([]);
+  const [onlyProblems, setOnlyProblems] = React.useState(false);
+  const [sendTestBusy, setSendTestBusy] = React.useState(false);
+  const [sendTestResult, setSendTestResult] = React.useState<SendTestResult | null>(null);
+  const [sendNotice, setSendNotice] = React.useState<{ kind: "error" | "success"; text: string } | null>(null);
+  const [diagIncludeLogs, setDiagIncludeLogs] = React.useState(false);
+  const [diagBusy, setDiagBusy] = React.useState(false);
+  const [diagResult, setDiagResult] = React.useState<DiagExportResult | null>(null);
   // Agent 预设列表（DSH 0.3+；切到人设页时拉一次）
   const [presetInfo, setPresetInfo] = React.useState<{
     available: boolean;
@@ -375,6 +397,17 @@ export function WechatPanel(props: { api: Api }) {
   // 更新/装依赖进行中时加快轮询，让进度条走得顺；平时 2 秒足够。
   usePoll(refreshStatus, updating || depsInstalling ? 500 : 2000);
   usePoll(refreshLogs, 1000);
+
+  // 发送记录：桥接 tab 打开时每 2 秒刷新。
+  const refreshSendTasks = React.useCallback(() => {
+    void api.sendTasks().then((r) => setSendTasks(r.tasks ?? [])).catch(() => undefined);
+  }, [api]);
+  React.useEffect(() => {
+    if (activeTab !== "bridge") return;
+    refreshSendTasks();
+    const timer = setInterval(refreshSendTasks, 2000);
+    return () => clearInterval(timer);
+  }, [activeTab, refreshSendTasks]);
 
   // 实时日志自动滚动：用 layoutEffect + 双 rAF 确保 DOM 布局完成后再贴底，
   // 否则新行还没排版，scrollHeight 仍是旧值，滚到一半就停住了。
@@ -482,6 +515,28 @@ export function WechatPanel(props: { api: Api }) {
         void refreshStatus();
       })
       .catch((e) => setGroupNotice({ kind: "error", text: String(e?.message ?? e) }));
+  };
+
+  const doSendTest = () => {
+    if (!window.confirm("向微信「文件传输助手」发送一条带随机编号的测试消息？\n\n会真实发送一条消息，用于核对发送链路与回执。")) return;
+    setSendNotice(null);
+    setSendTestResult(null);
+    setSendTestBusy(true);
+    api.sendTest()
+      .then((r) => { setSendTestResult(r); setSendNotice(null); refreshSendTasks(); })
+      .catch((e) => setSendNotice({ kind: "error", text: String(e?.message ?? e) }))
+      .finally(() => setSendTestBusy(false));
+  };
+  const doExportDiag = () => {
+    setSendNotice(null);
+    setDiagBusy(true);
+    api.exportDiagnostics(diagIncludeLogs)
+      .then((r) => {
+        setDiagResult(r);
+        setSendNotice({ kind: "success", text: `诊断包已导出：${r.path}` });
+      })
+      .catch((e) => setSendNotice({ kind: "error", text: String(e?.message ?? e) }))
+      .finally(() => setDiagBusy(false));
   };
 
   const numInput = (
@@ -1928,6 +1983,87 @@ export function WechatPanel(props: { api: Api }) {
               ),
             ),
       ),
+    ),
+
+    // -- 发送与诊断（bridge tab，v0.5.8）--
+    activeTab === "bridge" && h(
+      "div",
+      { className: "wc-card" },
+      h("div", { className: "wc-card-title" }, "发送与诊断"),
+      h(
+        "div",
+        { className: "wc-actions" },
+        h("button", {
+          className: "wc-btn wc-btn-primary",
+          disabled: sendTestBusy || status !== "running",
+          title: status !== "running" ? "桥接运行中才能测试发送" : "向微信「文件传输助手」发一条带随机编号的测试消息",
+          onClick: doSendTest,
+        }, sendTestBusy ? "发送中…" : "测试发送到文件传输助手"),
+        h(
+          "label",
+          { className: "wc-autoscroll", title: "默认导出脱敏包（不含日志原文和消息预览）；勾选后才附带最近日志原文" },
+          h("span", null, "包含日志原文"),
+          h(Switch, { checked: diagIncludeLogs, onChange: setDiagIncludeLogs }),
+        ),
+        h("button", { className: "wc-btn", disabled: diagBusy, onClick: doExportDiag }, diagBusy ? "导出中…" : "导出诊断包"),
+      ),
+      sendNotice
+        ? h("p", { className: sendNotice.kind === "error" ? "wc-error" : "wc-success" }, sendNotice.text)
+        : null,
+      sendTestResult
+        ? h("p", { className: sendTestResult.ok ? "wc-success" : "wc-error" },
+            `测试结果：编号 ${sendTestResult.code} · ${sendReceiptLabel(sendTestResult.receipt)} · ${sendTestResult.stage}` +
+            (sendTestResult.detail ? `（${sendTestResult.detail}）` : ""))
+        : null,
+      diagResult
+        ? h("p", { className: "wc-hint" }, `诊断包：${diagResult.path}（${(diagResult.bytes / 1024).toFixed(1)} KB，${diagResult.includeLogs ? "含日志原文" : "已脱敏"}）`)
+        : null,
+      h(
+        "div",
+        { className: "wc-card-title", style: { justifyContent: "space-between", marginTop: "10px" } },
+        `发送记录（${sendTasks.length}）`,
+        h(
+          "div",
+          { className: "wc-actions" },
+          h(
+            "label",
+            { className: "wc-autoscroll" },
+            h("span", null, "只看异常"),
+            h(Switch, { checked: onlyProblems, onChange: setOnlyProblems }),
+          ),
+          h("button", { className: "wc-btn", onClick: () => { refreshSendTasks(); } }, "刷新"),
+        ),
+      ),
+      (() => {
+        const list = onlyProblems
+          ? sendTasks.filter((t) => ["failed", "unconfirmed"].includes(String(t.receipt ?? t.state)))
+          : sendTasks;
+        if (list.length === 0) {
+          return h("p", { className: "wc-hint" }, sendTasks.length === 0 ? "还没有发送记录。收发消息后会在这里显示每条回复的回执状态。" : "没有异常记录。");
+        }
+        return h(
+          "div",
+          { className: "wc-sessions" },
+          list.map((t) =>
+            h(
+              "div",
+              { className: "wc-session-row", key: t.id, style: { flexDirection: "column", alignItems: "stretch", gap: "2px" } },
+              h(
+                "div",
+                { className: "wc-row", style: { justifyContent: "space-between", alignItems: "center" } },
+                h("span", { className: "wc-session-peer" }, `${fmtTime(t.startedAt)} · ${t.peerName || t.peer}`),
+                h("span", {},
+                  h("span", { className: "wc-badge" }, sendReceiptLabel(String(t.state))),
+                  " ",
+                  h("span", { className: "wc-hint" }, `${t.kind ?? "reply"}${t.bubbles ? ` · ${t.bubbles}条` : ""}${t.elapsedMs !== undefined ? ` · ${t.elapsedMs}ms` : ""}${t.stage ? ` · ${t.stage}` : ""}`),
+                ),
+              ),
+              h("div", { className: "wc-hint" }, `${t.textPreview || (t.textLength ? `（${t.textLength} 字）` : "—")}${t.detail ? ` ｜ ${t.detail}` : ""}`),
+            ),
+          ),
+        );
+      })(),
+      h("p", { className: "wc-hint" }, "回执四级：已确认（微信库核到发出记录）/ 已发送（提交完成但未见 DB 记录）/ 待核对（提交后结果不明，先看微信原会话，不要重复点发送）/ 失败。待核对与失败都不会自动重发。"),
     ),
   );
 }

@@ -253,6 +253,40 @@ export interface GroupColdStartConfig {
   maxPerDay: number;
 }
 
+export type SendReceipt = "confirmed" | "sent" | "unconfirmed" | "failed";
+
+export interface SendTaskRecord {
+  id: string;
+  peer: string;
+  peerName?: string;
+  kind?: string;
+  startedAt: number;
+  doneAt?: number;
+  elapsedMs?: number;
+  state: "queued" | "generating" | "sending" | SendReceipt | string;
+  receipt?: SendReceipt | string;
+  stage?: string;
+  detail?: string;
+  textPreview?: string;
+  textLength?: number;
+  bubbles?: number;
+}
+
+export interface SendTestResult {
+  taskId: string;
+  code: string;
+  receipt: SendReceipt;
+  stage: string;
+  detail?: string;
+  ok: boolean;
+}
+
+export interface DiagExportResult {
+  path: string;
+  bytes: number;
+  includeLogs: boolean;
+}
+
 export interface GroupMemberOverrideConfig {
   mode: "follow" | "always" | "at_only" | "never";
   /** 单独覆盖本群插话概率 0-100；不填跟随本群 */
@@ -343,8 +377,20 @@ export class Api {
   }; targetVersion: string; targetSource?: "github" | "fallback"; targetError?: string }> {
     return this.call("bridge.deps.upgradeState", { force });
   }
-  sendActive(peer: string, text: string): Promise<{ sent: boolean }> {
+  sendActive(peer: string, text: string): Promise<{ sent: boolean; receipt?: SendReceipt; stage?: string }> {
     return this.call("bridge.sendActive", { peer, text });
+  }
+  /** 最近 40 条发送任务记录（新的在前）。 */
+  sendTasks(): Promise<{ tasks: SendTaskRecord[] }> {
+    return this.call("bridge.sendTasks");
+  }
+  /** 发一条带随机编号的测试消息到「文件传输助手」。 */
+  sendTest(): Promise<SendTestResult> {
+    return this.call("bridge.sendTest");
+  }
+  /** 导出脱敏诊断包；includeLogs=true 才附带最近日志原文。 */
+  exportDiagnostics(includeLogs = false): Promise<DiagExportResult> {
+    return this.call("diag.export", { includeLogs });
   }
   listMoments(limit = 20): Promise<any[]> {
     return this.call("moments.list", { limit });

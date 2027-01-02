@@ -27,7 +27,8 @@ import { deleteMarkdown, listMarkdown, markdownSize, parseWorldbook, readMarkdow
 import { countMemes, loadMemeBook } from "./memes";
 import { humanizeReply, shouldReply } from "./reply";
 import { coldStartDue, effectiveGroupRule, emptyGroupState, evaluateGroupReply, isNamedAtBot, isSilenceCommand, localDayKey, normalizeGroupState, type GroupReplyState } from "./group-rules";
-import { BridgeProcess, type InboundMessage, type LogLine } from "./bridge";
+import { BridgeProcess, type InboundMessage, type LogLine, type BridgeSendResult, type SendReceipt } from "./bridge";
+import { buildDiagnosticsReport, type DiagnosticsSendTask } from "./diagnostics";
 import { checkDeps, installDeps, resolvePython, diagnosePywin32, repairPywin32, upgradeWechatauto, rollbackWechatauto, readUpgradeState, fetchLatestWechatautoVersion, cachedLatestWechatautoVersion, type DepsProgress } from "./deps";
 import { resolveDshCli, findReleaseAsset, findLatestRelease, compareVersions, type UpdateChannel, downloadTgz, installTgz, currentProfile, profileDir, repairDanglingTgzDeps } from "./updater";
 import { installMemory } from "./memory";
@@ -362,6 +363,130 @@ function apply(ctx: any, _config: unknown) {
     return state;
   }
   loadGroupStates();
+
+  // -- 发送任务与回执（v0.5.8）--------------------------------------------------
+  // 每轮发送落一条任务记录（最近 40 条持久化到 send-tasks.json），
+  // 回执四级：confirmed / sent / unconfirmed / failed；后两级绝不自动重发。
+  type SendTaskState = "queued" | "generating" | "sending" | "confirmed" | "sent" | "unconfirmed" | "failed";
+  interface SendTaskRecord extends DiagnosticsSendTask {
+    id: string;
+    peer: string;
+    kind: string;
+    startedAt: number;
+    state: SendTaskState;
+    textPreview: string;
+    textLength: number;
+  }
+  const MAX_SEND_TASKS = 40;
+  const sendTasksFile = join(dataDir, "send-tasks.json");
+  const sendTasks: SendTaskRecord[] = [];
+  const pendingSends = new Map<string, (result: BridgeSendResult) => void>();
+
+  function loadSendTasks(): void {
+    try {
+      if (!existsSync(sendTasksFile)) return;
+      const raw = JSON.parse(readFileSync(sendTasksFile, "utf8"));
+      if (Array.isArray(raw)) {
+        for (const item of raw) {
+          if (item && typeof item === "object" && item.id) sendTasks.push(item as SendTaskRecord);
+        }
+        if (sendTasks.length > MAX_SEND_TASKS) sendTasks.splice(0, sendTasks.length - MAX_SEND_TASKS);
+      }
+    } catch (error) {
+      logger.warn(`[${name}] 读取 send-tasks 失败: ${String(error)}`);
+    }
+  }
+
+  function saveSendTasks(): void {
+    try {
+      writeFileSync(sendTasksFile, JSON.stringify(sendTasks.slice(-MAX_SEND_TASKS)), "utf8");
+    } catch (error) {
+      logger.warn(`[${name}] 写入 send-tasks 失败: ${String(error)}`);
+    }
+  }
+
+  function pushSendTask(task: SendTaskRecord): void {
+    sendTasks.push(task);
+    if (sendTasks.length > MAX_SEND_TASKS) sendTasks.splice(0, sendTasks.length - MAX_SEND_TASKS);
+    saveSendTasks();
+  }
+
+  function findSendTask(id: string): SendTaskRecord | undefined {
+    return sendTasks.find((t) => t.id === id);
+  }
+
+  function updateSendTask(id: string, patch: Partial<SendTaskRecord>): SendTaskRecord | undefined {
+    const task = findSendTask(id);
+    if (!task) return undefined;
+    Object.assign(task, patch);
+    saveSendTasks();
+    return task;
+  }
+
+  function previewText(text: string, max = 40): string {
+    const t = String(text ?? "").replace(/\s+/g, " ").trim();
+    return t.length > max ? `${t.slice(0, max)}…` : t;
+  }
+
+  function receiptLabel(receipt?: string): string {
+    switch (receipt) {
+      case "confirmed": return "已确认";
+      case "sent": return "已发送";
+      case "unconfirmed": return "待核对";
+      case "failed": return "失败";
+      default: return String(receipt ?? "未知");
+    }
+  }
+
+  loadSendTasks();
+
+  // 桥接 emit send_result → 兑现等待中的 Promise。
+  bridge.onSendResult = (result: BridgeSendResult) => {
+    const resolver = result.attemptId ? pendingSends.get(result.attemptId) : undefined;
+    if (resolver) {
+      pendingSends.delete(result.attemptId);
+      resolver(result);
+      return;
+    }
+    // 迟到的回执（已超时落定）：只记日志，不改已落定状态，也绝不触发重发。
+    log("debug", `收到迟到/未知的发送回执 attempt=${result.attemptId || "?"} receipt=${result.receipt} stage=${result.stage}`);
+  };
+
+  /** 发一条文本并等待桥接回执；超时按 unconfirmed 落定，绝不自动重发。 */
+  async function sendOneWithReceipt(peer: string, text: string): Promise<BridgeSendResult> {
+    if (bridge.status !== "running") {
+      return { attemptId: "", who: peer, ok: false, receipt: "failed", stage: "bridge-unavailable", detail: "桥接未运行", elapsedMs: 0 };
+    }
+    const attemptId = `s${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const started = Date.now();
+    return await new Promise<BridgeSendResult>((resolve) => {
+      const timer = setTimeout(() => {
+        if (pendingSends.delete(attemptId)) {
+          resolve({ attemptId, who: peer, ok: false, receipt: "unconfirmed", stage: "no-bridge-result", detail: "等待桥接发送结果超时", elapsedMs: Date.now() - started });
+        }
+      }, 90_000);
+      pendingSends.set(attemptId, (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      });
+      const ok = bridge.sendText(peer, text, store.config.sendMode, attemptId);
+      if (!ok) {
+        clearTimeout(timer);
+        pendingSends.delete(attemptId);
+        resolve({ attemptId, who: peer, ok: false, receipt: "failed", stage: "bridge-send-failed", detail: "无法写入桥接进程", elapsedMs: Date.now() - started });
+      }
+    });
+  }
+
+  /** 汇总多条气泡的回执：取最差的（failed > unconfirmed > sent > confirmed）。 */
+  function aggregateReceipt(results: BridgeSendResult[]): SendReceipt {
+    const rank: Record<SendReceipt, number> = { confirmed: 0, sent: 1, unconfirmed: 2, failed: 3 };
+    let worst: SendReceipt = results.length ? results[0].receipt : "failed";
+    for (const r of results) {
+      if (rank[r.receipt] > rank[worst]) worst = r.receipt;
+    }
+    return worst;
+  }
 
   // 朋友圈工具（模型自主决定读/点赞/评论）。
   const momentsDispose = installMomentsTools(ctx, {
@@ -833,13 +958,41 @@ function apply(ctx: any, _config: unknown) {
     }
   }
 
-  /** 把一条回复按人设规则拆气泡、加打字延迟、逐条发送（微信消息与定时投递共用）。 */
-  async function sendBubbles(peer: string, replyText: string, inboundText: string, tag = "回复") {
+  /**
+   * 把一条回复按人设规则拆气泡、加打字延迟、逐条发送（微信消息与定时投递共用）。
+   * 每条气泡等待桥接的结构化回执；汇总写进发送任务记录（最近 40 条）。
+   * 任何一条 unconfirmed/failed 就停发后续气泡，绝不自动重发。
+   */
+  async function sendBubbles(peer: string, replyText: string, inboundText: string, tag = "回复", opts: { kind?: string; taskId?: string } = {}) {
     const bubbles = humanizeReply(store.config, replyText, inboundText);
+    const startedAt = Date.now();
+    let taskId = opts.taskId;
     if (bubbles.length === 0) {
       log("warn", `${tag} ${peer}：拟人化后没有可发送内容（原文 ${replyText.length} 字），未发送`);
+      const existing = taskId ? findSendTask(taskId) : undefined;
+      if (taskId) {
+        updateSendTask(taskId, {
+          state: "failed", receipt: "failed", stage: "humanize-empty",
+          detail: `拟人化后没有可发送内容（原文 ${replyText.length} 字）`,
+          doneAt: Date.now(), elapsedMs: Date.now() - (existing?.startedAt ?? startedAt),
+        });
+      }
       return;
     }
+    if (!taskId) {
+      taskId = `t${startedAt}_${Math.random().toString(36).slice(2, 8)}`;
+      pushSendTask({
+        id: taskId, peer, peerName: sessionMap.get(peer)?.displayName ?? "", kind: opts.kind ?? "reply",
+        startedAt, state: "sending", textPreview: previewText(bubbles.join(" / ")), textLength: bubbles.join("").length,
+        bubbles: bubbles.length,
+      });
+    } else {
+      updateSendTask(taskId, {
+        state: "sending", kind: opts.kind ?? findSendTask(taskId)?.kind ?? "reply",
+        bubbles: bubbles.length, textPreview: previewText(bubbles.join(" / ")), textLength: bubbles.join("").length,
+      });
+    }
+    const results: BridgeSendResult[] = [];
     for (const bubble of bubbles) {
       // 拟人打字延迟：按字数停顿，模拟真人逐字输入，单条消息封顶。
       if (store.config.humanize.typingDelay) {
@@ -850,15 +1003,38 @@ function apply(ctx: any, _config: unknown) {
         );
         if (delay > 0) await sleep(delay);
       }
-      const ok = bridge.sendText(peer, bubble);
-      // sendText 返回 false 通常是桥接进程没在跑，之前会被静默吞掉，
-      // 表现为「日志里没有发出消息的提示」。
-      if (ok) log("info", `${tag} ${peer}：${truncate(bubble)}`);
-      else log("error", `${tag} ${peer}：发送失败（桥接未运行？）— ${truncate(bubble)}`);
+      const result = await sendOneWithReceipt(peer, bubble);
+      results.push(result);
+      if (result.ok) {
+        log("info", `${tag} ${peer}：${truncate(bubble)}（${receiptLabel(result.receipt)}${result.stage ? ` · ${result.stage}` : ""}）`);
+      } else if (result.receipt === "unconfirmed") {
+        log("warn", `${tag} ${peer}：发送结果待核对（${result.stage}${result.detail ? `：${result.detail}` : ""}）— 请先看微信原会话，不要重复点发送；${truncate(bubble)}`);
+      } else {
+        log("error", `${tag} ${peer}：发送失败（${result.stage}${result.detail ? `：${result.detail}` : ""}）— ${truncate(bubble)}`);
+      }
+      if (result.receipt === "unconfirmed" || result.receipt === "failed") {
+        // 状态不明或失败时不再继续发后续气泡，避免把会话搅乱；也绝不自动重发。
+        break;
+      }
       if (store.config.humanize.bubbleGapMs > 0) await sleep(store.config.humanize.bubbleGapMs);
     }
-    lastReplied.set(peer, Date.now());
-    sessionMap.touch(peer);
+    const receipt = aggregateReceipt(results);
+    const doneAt = Date.now();
+    const last = results[results.length - 1];
+    updateSendTask(taskId, {
+      state: receipt,
+      receipt,
+      stage: last?.stage ?? "none",
+      detail: results.filter((r) => r.detail).map((r) => r.detail).join("; ").slice(0, 200),
+      doneAt,
+      elapsedMs: doneAt - startedAt,
+    });
+    if (receipt === "confirmed" || receipt === "sent") {
+      lastReplied.set(peer, Date.now());
+      sessionMap.touch(peer);
+    } else {
+      log("warn", `${tag} ${peer}：未全部发出（${receiptLabel(receipt)}），不自动重发；请在「发送记录」查看并核对微信原会话`);
+    }
   }
 
   // -- 主动关心（care）------------------------------------------------------
@@ -978,7 +1154,7 @@ function apply(ctx: any, _config: unknown) {
         return;
       }
 
-      await sendBubbles(peer, replyText, "", force ? "主动搭话(测试)" : "主动搭话");
+      await sendBubbles(peer, replyText, "", force ? "主动搭话(测试)" : "主动搭话", { kind: "care" });
       if (!force) {
         careLastSentTs = Date.now();
         careSentToday += 1;
@@ -1125,7 +1301,7 @@ function apply(ctx: any, _config: unknown) {
         log("info", `冷场开话题 ${peer}：模型选择跳过`);
         return;
       }
-      await sendBubbles(peer, replyText, "", "冷场开话题");
+      await sendBubbles(peer, replyText, "", "冷场开话题", { kind: "coldStart" });
     } catch (error) {
       logger.warn(`[${name}] 冷场开话题异常 ${peer}: ${String(error)}`);
     }
@@ -1369,7 +1545,7 @@ function apply(ctx: any, _config: unknown) {
         return;
       }
       log("info", `定时任务回复已捕获（${peer}，${text.length} 字），正在投递…`);
-      void sendBubbles(peer, text, "", "定时投递").catch((error) =>
+      void sendBubbles(peer, text, "", "定时投递", { kind: "scheduled" }).catch((error) =>
         logger.warn(`[${name}] 定时投递失败 (${peer}): ${String(error)}`),
       );
     } catch (error) {
@@ -1396,6 +1572,16 @@ function apply(ctx: any, _config: unknown) {
       const turnLore = buildTurnLore(store.config, baseText);
       const inboundText = turnLore ? `${baseText}\n\n${turnLore}` : baseText;
       const before = assistantCount(agent);
+      // 发送任务记录：先落一条 generating，回复出来后在 sendBubbles 里推进状态。
+      const taskStartedAt = Date.now();
+      const taskId = `t${taskStartedAt}_${Math.random().toString(36).slice(2, 8)}`;
+      pushSendTask({
+        id: taskId, peer, peerName: msg.displayName || sessionMap.get(peer)?.displayName || "",
+        kind: "reply", startedAt: taskStartedAt, state: "generating", textPreview: "", textLength: 0,
+      });
+      const finishNoReply = (stage: string, detail: string) => {
+        updateSendTask(taskId, { state: "failed", receipt: "failed", stage, detail, doneAt: Date.now(), elapsedMs: Date.now() - taskStartedAt });
+      };
 
       // 图片直传（对齐 dsh-im）：桥接已把微信图片源文件解密落盘，路径随消息带过来。
       // 关键：必须先经 attachments.saveImages() 存成 DSH 附件引用，再以
@@ -1426,6 +1612,7 @@ function apply(ctx: any, _config: unknown) {
       } catch {
         // Timeout / pending approval — do not send a partial reply.
         logger.warn(`[${name}] ${peer} 等待回复超时，跳过本轮发送`);
+        finishNoReply("timeout", "等待模型回复超时（不发送半截回复）");
         return;
       }
 
@@ -1435,12 +1622,12 @@ function apply(ctx: any, _config: unknown) {
 
       // Only send when the turn actually produced a new assistant message,
       // otherwise the "last assistant message" would be a stale one.
-      if (assistantCount(agent) <= before) return;
+      if (assistantCount(agent) <= before) { finishNoReply("no-reply", "模型没有产生新回复"); return; }
 
       const replyText = extractLastAssistantText(agent);
-      if (!replyText) return;
+      if (!replyText) { finishNoReply("empty-reply", "回复正文为空"); return; }
 
-      await sendBubbles(peer, replyText, msg.content);
+      await sendBubbles(peer, replyText, msg.content, "回复", { taskId });
     } catch (error) {
       logger.error(`[${name}] 处理消息失败 (${peer}): ${String(error)}`);
     }
@@ -1972,7 +2159,7 @@ function apply(ctx: any, _config: unknown) {
     log("info", `收到更新指令（${peer}）：${command}（直接执行，不经过模型）`);
     const started = await startUpdate(channelArg);
     try {
-      await sendBubbles(peer, started.message, "", "更新");
+      await sendBubbles(peer, started.message, "", "更新", { kind: "update" });
     } catch (error) {
       logger.warn(`[${name}] 更新指令回复失败: ${String(error)}`);
     }
@@ -1983,7 +2170,7 @@ function apply(ctx: any, _config: unknown) {
         clearInterval(timer);
         const result = updateResult?.message;
         if (!result) return;
-        void sendBubbles(peer, result, "", "更新").catch(() => undefined);
+        void sendBubbles(peer, result, "", "更新", { kind: "update" }).catch(() => undefined);
       }, 2000);
       // 兜底：10 分钟后无论成败都停掉轮询，避免定时器泄漏。
       setTimeout(() => clearInterval(timer), 10 * 60_000).unref?.();
@@ -2212,11 +2399,67 @@ function apply(ctx: any, _config: unknown) {
           const text = String(payload?.text ?? "").trim();
           if (!peer || !text) return fail("bad-request", "缺少 peer 或 text。");
           if (bridge.status !== "running") return fail("not-running", "桥接未运行，无法发送。");
-          const ok = bridge.sendText(peer, text);
-          if (!ok) return fail("send-failed", "发送通道不可用。");
-          log("info", `主动发送 ${peer}：${truncate(text)}`);
+          const startedAt = Date.now();
+          const taskId = `t${startedAt}_${Math.random().toString(36).slice(2, 8)}`;
+          pushSendTask({ id: taskId, peer, peerName: sessionMap.get(peer)?.displayName ?? "", kind: "active", startedAt, state: "sending", textPreview: previewText(text), textLength: [...text].length, bubbles: 1 });
+          const r = await sendOneWithReceipt(peer, text);
+          const doneAt = Date.now();
+          updateSendTask(taskId, { state: r.receipt, receipt: r.receipt, stage: r.stage, detail: r.detail, doneAt, elapsedMs: doneAt - startedAt });
+          if (!r.ok) return fail("send-failed", `发送${receiptLabel(r.receipt)}：${r.stage}${r.detail ? ` ${r.detail}` : ""}`);
+          log("info", `主动发送 ${peer}：${truncate(text)}（${receiptLabel(r.receipt)}）`);
           sessionMap.touch(peer);
-          return { ok: true, value: { sent: true } };
+          return { ok: true, value: { sent: true, receipt: r.receipt, stage: r.stage } };
+        }
+        case "bridge.sendTasks": {
+          // 最近 40 条发送任务（新的在前）。
+          return { ok: true, value: { tasks: [...sendTasks].reverse() } };
+        }
+        case "bridge.sendTest": {
+          // 发一条带随机编号的测试消息到「文件传输助手」，核对整条发送链路与回执。
+          if (bridge.status !== "running") return fail("not-running", "桥接未运行，无法发送测试消息。");
+          const code = String(Math.floor(100000 + Math.random() * 900000));
+          const text = `[微信连接器测试] 测试编号 ${code}（收到说明发送链路正常）`;
+          const startedAt = Date.now();
+          const taskId = `t${startedAt}_${Math.random().toString(36).slice(2, 8)}`;
+          pushSendTask({ id: taskId, peer: "filehelper", peerName: "文件传输助手", kind: "test", startedAt, state: "sending", textPreview: previewText(text), textLength: [...text].length, bubbles: 1 });
+          const r = await sendOneWithReceipt("filehelper", text);
+          const doneAt = Date.now();
+          updateSendTask(taskId, { state: r.receipt, receipt: r.receipt, stage: r.stage, detail: r.detail, doneAt, elapsedMs: doneAt - startedAt });
+          log(r.ok ? "info" : "warn", `测试发送到文件传输助手（编号 ${code}）：${receiptLabel(r.receipt)}（${r.stage}）`);
+          return { ok: true, value: { taskId, code, receipt: r.receipt, stage: r.stage, detail: r.detail, ok: r.ok } };
+        }
+        case "diag.export": {
+          // 导出诊断包：默认脱敏（不含日志原文/消息预览/明文 wxid）；勾选后才附带日志原文。
+          const includeLogs = Boolean(payload?.includeLogs);
+          try {
+            const dir = join(dataDir, "diagnostics");
+            mkdirSync(dir, { recursive: true });
+            const now = Date.now();
+            const d = new Date(now);
+            const p2 = (n: number) => String(n).padStart(2, "0");
+            const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
+            const report = buildDiagnosticsReport({
+              pluginVersion: PLUGIN_VERSION,
+              platform: process.platform,
+              arch: process.arch,
+              node: process.version,
+              bridge: { status: bridge.status, lastError: bridge.lastError },
+              deps: depsResult,
+              workspace: { configured: Boolean((store.config.workspace ?? "").trim()), effective: resolveWorkspace() },
+              config: store.config,
+              sendTasks: sendTasks.map((t) => ({ ...t })),
+              logs: includeLogs ? bridge.logLines.map((l) => ({ seq: l.seq, time: l.time, level: l.level, text: l.text })) : [],
+              includeLogs,
+              now,
+            });
+            const file = join(dir, `diag-${stamp}${includeLogs ? "-with-logs" : ""}.json`);
+            const json = JSON.stringify(report, null, 2);
+            writeFileSync(file, json, "utf8");
+            log("info", `已导出诊断包：${file}（${json.length} 字节，${includeLogs ? "含日志原文" : "已脱敏，不含日志原文"}）`);
+            return { ok: true, value: { path: file, bytes: json.length, includeLogs } };
+          } catch (error) {
+            return fail("diag-failed", `导出诊断包失败：${String(error)}`);
+          }
         }
         case "bridge.logs": {
           const after = Number(payload?.afterSeq ?? -1);

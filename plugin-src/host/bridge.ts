@@ -21,6 +21,20 @@ export interface AsrRuntimeConfig {
 
 export type BridgeStatus = "stopped" | "starting" | "running" | "error";
 
+/** 四级发送回执：confirmed 查到自身发出记录；sent 提交完成但未见 DB 记录；
+ *  unconfirmed 提交后无法确认（绝不自动重发）；failed 未提交成功。 */
+export type SendReceipt = "confirmed" | "sent" | "unconfirmed" | "failed";
+
+export interface BridgeSendResult {
+  attemptId: string;
+  who: string;
+  ok: boolean;
+  receipt: SendReceipt;
+  stage: string;
+  detail: string;
+  elapsedMs: number;
+}
+
 export interface InboundMessage {
   type: "message";
   peerType: "contact" | "group" | "self" | "system";
@@ -71,6 +85,8 @@ export class BridgeProcess {
   onImageReady: ((msg: InboundMessage) => void) | null = null;
   onStatusChange: ((status: BridgeStatus) => void) | null = null;
   onLog: ((line: LogLine) => void) | null = null;
+  /** 每条发送的结构化回执（send_result 事件）。 */
+  onSendResult: ((result: BridgeSendResult) => void) | null = null;
   /** 待响应的 stdin 请求（requestId -> resolve），用于朋友圈读取/互动等有返回值的命令。 */
   private pendingRequests = new Map<string, (value: unknown) => void>();
 
@@ -217,6 +233,21 @@ export class BridgeProcess {
           }
           break;
         }
+        case "send_result": {
+          const receipt = ["confirmed", "sent", "unconfirmed", "failed"].includes(String(event.receipt))
+            ? (String(event.receipt) as SendReceipt)
+            : "unconfirmed";
+          this.onSendResult?.({
+            attemptId: String(event.attemptId ?? ""),
+            who: String(event.who ?? ""),
+            ok: Boolean(event.ok),
+            receipt,
+            stage: String(event.stage ?? ""),
+            detail: String(event.detail ?? ""),
+            elapsedMs: Number(event.elapsedMs) || 0,
+          });
+          break;
+        }
         case "log":
           this.pushLog(
             (["info", "warn", "error", "debug"].includes(String(event.level))
@@ -247,13 +278,17 @@ export class BridgeProcess {
     }
   }
 
-  sendText(who: string, text: string, mode?: SendMode): boolean {
-    return this.send({
+  /** 发送文本；返回本次发送的 attemptId（桥接此后会 emit send_result 回执）。 */
+  sendText(who: string, text: string, mode?: SendMode, attemptId?: string): string | null {
+    if (!attemptId) return null;
+    const ok = this.send({
       type: "send",
       who,
       text,
       mode: mode ?? this.config.sendMode,
+      attemptId,
     });
+    return ok ? attemptId : null;
   }
 
   /** 发一条带 requestId 的命令，等待 moments_result 响应（超时 resolve undefined）。 */

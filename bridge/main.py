@@ -253,10 +253,13 @@ def main() -> int:
                 who = str(cmd.get("who", ""))
                 text = str(cmd.get("text", ""))
                 mode = str(cmd.get("mode", send_mode))
+                attempt_id = str(cmd.get("attemptId", "") or "")
                 if not who or not text:
                     log("warn", "send 命令缺少 who/text")
+                    emit("send_result", attemptId=attempt_id, who=who, ok=False,
+                         receipt="failed", stage="bad-command", detail="缺少 who/text", elapsedMs=0)
                     continue
-                runtime.send_text(who, text, mode)
+                runtime.send_text(who, text, mode, attempt_id)
             elif cmd_type == "moments_list":
                 try:
                     from moments import list_moments
@@ -668,25 +671,86 @@ class WeChatRuntime:
         log("warn", f"所有候选名都打不开会话：{names}")
         return False
 
-    def send_text(self, who: str, text: str, mode: str = "auto") -> None:
+    def _verify_sent_in_db(self, who: str, text: str, since_ts: float, timeout: float = 1.5) -> bool:
+        """发完后在本地库核对「自己发出的这条消息」：查到才算 confirmed。
+
+        查不到（库还没落盘 / 接口差异）不重试发送，只把回执降级为 sent/unconfirmed。
+        """
+        try:
+            my = str(getattr(self.db, "wxid", "") or "")
+            target = "".join(str(text or "").split())
+            if not my or not target:
+                return False
+            deadline = time.time() + timeout
+            while True:
+                try:
+                    msgs = self.db.get_messages(who, limit=12) or []
+                except Exception:  # noqa: BLE001
+                    msgs = []
+                for m in msgs:
+                    try:
+                        if str(m.get("sender_username", "") or "") != my:
+                            continue
+                        ct = float(m.get("create_time") or 0)
+                        if ct and ct < since_ts - 5:
+                            continue
+                        content = "".join(str(m.get("content", "") or "").split())
+                        if content and (target == content or target in content or content in target):
+                            return True
+                    except Exception:  # noqa: BLE001
+                        continue
+                if time.time() >= deadline:
+                    return False
+                time.sleep(0.25)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def send_text(self, who: str, text: str, mode: str = "auto", attempt_id: str = "") -> dict:
+        """发送一条文本并返回结构化回执；同时 emit("send_result") 给宿主。
+
+        receipt 四级：confirmed（库里查到自身发出记录）/ sent（提交完成且前端核验
+        通过，但未见 DB 记录）/ unconfirmed（提交后无法确认，绝不自动重发）/
+        failed（前置核验失败或未提交成功）。
+        """
+        started = time.time()
+        result = {"attemptId": attempt_id, "who": who, "ok": False, "receipt": "failed",
+                  "stage": "init", "detail": "", "elapsedMs": 0}
+
+        def finish(receipt: str, stage: str, detail: str = "") -> dict:
+            result["receipt"] = receipt
+            result["stage"] = stage
+            result["detail"] = detail[:300]
+            result["ok"] = receipt in ("confirmed", "sent")
+            result["elapsedMs"] = int((time.time() - started) * 1000)
+            emit("send_result", **result)
+            return result
+
         with self._send_lock:
             try:
                 if mode == "bg":
-                    ok = self._send_background(who, text)
-                    if ok:
-                        log("info", f"[bg] 已发送给 {who}")
-                        return
-                    log("warn", "后台发送失败，回退前台 UIA 发送")
-                self._send_front(who, text)
+                    r = self._send_background(who, text)
+                    if isinstance(r, dict) and r.get("ok"):
+                        log("info", f"[bg] 已提交给 {who}")
+                        if self._verify_sent_in_db(who, text, started):
+                            return finish("confirmed", "db-confirmed")
+                        return finish("sent", "bg-submitted", str(r.get("detail", "")))
+                    stage = str(r.get("stage") or "bg-failed") if isinstance(r, dict) else "bg-failed"
+                    detail = str(r.get("detail") or "") if isinstance(r, dict) else ""
+                    log("warn", f"后台发送失败（{stage} {detail}），回退前台 UIA 发送")
+                fr = self._send_front(who, text)
+                return finish(str(fr.get("receipt") or "failed"), str(fr.get("stage") or "front-failed"), str(fr.get("detail") or ""))
             except Exception as exc:  # noqa: BLE001
                 log("error", f"发送给 {who} 失败：{exc}")
+                return finish("unconfirmed", "exception", str(exc)[:200])
 
-    def _send_front(self, who: str, text: str) -> None:
+    def _send_front(self, who: str, text: str) -> dict:
+        """前台 UIA 发送：逐步核验目标会话 → 写入输入框 → 提交 → 回执核对。"""
+        t0 = time.time()
         gui = self._get_gui()
         # 已是当前会话则跳过 open_chat（侧栏搜索+点击+固定等待是主要耗时点）。
         if not self.open_chat_resolved(gui, who):
             log("warn", f"[front] 打开会话失败：{who}")
-            return
+            return {"receipt": "failed", "stage": "open-chat-failed", "detail": "无法打开目标会话"}
         # 最后防线：输入前再读一次当前会话，严格确认是目标，防止发错人。
         from chat_match import any_chat_name_matches
         try:
@@ -696,20 +760,40 @@ class WeChatRuntime:
             current = None
         if current and not any_chat_name_matches(current, self._names_for(who)):
             log("warn", f"[front] 当前会话 {current!r} 与目标 {who} 不符，放弃发送")
-            return
+            return {"receipt": "failed", "stage": "chat-mismatch", "detail": f"当前会话 {current!r} 与目标不符"}
         # 快速路径：复用上次成功发送缓存的输入框坐标，不再重新探测。
         box = getattr(gui, "_last_input_box", None)
-        if box is not None and gui.input_text(text, box=box, fast=True):
-            if gui.click_send(fast=True):
-                log("info", f"[front] 已发送给 {who}")
-                return
-        # 完整路径（会重新探测输入框并缓存，供下次快速路径使用）。
-        if gui.input_text(text) and gui.click_send():
-            log("info", f"[front] 已发送给 {who}")
-        else:
-            log("warn", f"[front] 发送失败：{who}")
+        input_ok = False
+        submitted = False
+        try:
+            if box is not None and gui.input_text(text, box=box, fast=True):
+                input_ok = True
+                submitted = bool(gui.click_send(fast=True))
+            if not input_ok:
+                # 完整路径（会重新探测输入框并缓存，供下次快速路径使用）。
+                if gui.input_text(text):
+                    input_ok = True
+                    submitted = bool(gui.click_send())
+        except Exception as exc:  # noqa: BLE001
+            if input_ok:
+                # 正文已写入但提交动作异常：结果不明 → 待核对，绝不重发。
+                log("warn", f"[front] 提交时异常，结果待核对：{exc}")
+                return {"receipt": "unconfirmed", "stage": "submit-unknown", "detail": str(exc)[:200]}
+            log("warn", f"[front] 输入异常：{exc}")
+            return {"receipt": "failed", "stage": "input-failed", "detail": str(exc)[:200]}
+        if not input_ok:
+            log("warn", f"[front] 发送失败（输入框未写入）：{who}")
+            return {"receipt": "failed", "stage": "input-failed", "detail": "输入框写入失败"}
+        if not submitted:
+            log("warn", f"[front] 提交未成功，结果待核对：{who}")
+            return {"receipt": "unconfirmed", "stage": "submit-unconfirmed", "detail": "点击发送未成功"}
+        if self._verify_sent_in_db(who, text, t0):
+            log("info", f"[front] 已发送给 {who}（已核对发出记录）")
+            return {"receipt": "confirmed", "stage": "db-confirmed", "detail": ""}
+        log("info", f"[front] 已提交给 {who}（暂未查到发出记录，回执 sent）")
+        return {"receipt": "sent", "stage": "submitted", "detail": ""}
 
-    def _send_background(self, who: str, text: str) -> bool:
+    def _send_background(self, who: str, text: str) -> dict:
         # 测试版 v2：完整 SPI_SETSCREENREADER + accessibility gate + FindAll + PostMessage 方案
         try:
             from bg_send_v2 import send_background_v2
@@ -719,20 +803,24 @@ class WeChatRuntime:
                 shown=getattr(self, "_peer_names", {}).get(who, ""),
             )
             if ok:
-                return True
+                return {"ok": True, "stage": "bgv2", "detail": str(reason or "")}
             log("info", f"bgv2 发送失败（{reason}），回退 v1")
         except Exception as exc:  # noqa: BLE001
             log("debug", f"bgv2 通道不可用：{exc}")
+            reason = type(exc).__name__
         # v1：UIA 拿输入框句柄 + PostMessage（尽力而为）
         try:
             from bg_send import send_background  # noqa: PLC0415
             from chat_names import resolve_chat_names  # noqa: PLC0415
 
-            return send_background(self._get_gui(), who, text,
-                                   names=resolve_chat_names(self.db, who))
+            ok1 = send_background(self._get_gui(), who, text,
+                                  names=resolve_chat_names(self.db, who))
+            if ok1:
+                return {"ok": True, "stage": "bgv1", "detail": "sent"}
+            return {"ok": False, "stage": f"bg:{reason}", "detail": "后台通道未提交成功"}
         except Exception as exc:  # noqa: BLE001
             log("debug", f"后台发送通道不可用：{exc}")
-            return False
+            return {"ok": False, "stage": f"bg:{reason}", "detail": str(exc)[:200]}
 
     def stop(self) -> None:
         try:
